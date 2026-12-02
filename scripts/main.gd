@@ -563,9 +563,19 @@ func _on_bomb_button() -> void:
 	aim_held = false
 
 
-## Стоимость броска: после гибели — дороже (BOMB_DEAD_COST_MULT).
+## Значение «база × ставка раунда», округлённое до 10 (цены и награды оружия).
+func by_rate(base: float) -> int:
+	return int(roundf(base * points_rate / 10.0)) * 10
+
+
+## Цена ракеты сейчас.
+func rocket_cost() -> int:
+	return by_rate(C.ROCKET_COST)
+
+
+## Стоимость броска (база × ставка; после гибели — × BOMB_DEAD_COST_MULT).
 func bomb_cost(s: Node2D) -> int:
-	return C.BOMB_COST * (C.BOMB_DEAD_COST_MULT if not s.is_alive() else 1)
+	return by_rate(C.BOMB_COST) * (C.BOMB_DEAD_COST_MULT if not s.is_alive() else 1)
 
 
 ## Прицеливание: круг взрыва следует за мышью или пальцем.
@@ -599,8 +609,10 @@ func _aim_ok(p: Vector2) -> bool:
 ## Бросок бомбы любым серфером (игроком или ботом).
 func _throw_bomb(thrower: Node2D, target: Vector2) -> void:
 	var cost := bomb_cost(thrower)
-	var mult: int = C.BOMB_DEAD_REWARD_MULT if not thrower.is_alive() else C.BOMB_REWARD_MULT
+	var mult: float = C.BOMB_DEAD_REWARD_MULT if not thrower.is_alive() else C.BOMB_REWARD_MULT
 	thrower.score -= cost
+	thrower.stats["bomb_spent"] += cost
+	thrower.stats["bombs"] += 1
 	thrower.bomb_cd = C.BOMB_COOLDOWN
 	target.x = C.wrap_x(target.x)  # поле кольцевое
 	bombs.append({"target": target, "t": 0.0, "reward": cost * mult, "thrower": thrower})
@@ -658,6 +670,7 @@ func _update_bombs(delta: float) -> void:
 					reward += b["reward"] * mult
 		if reward > 0.0:
 			thrower.score += int(reward)
+			thrower.stats["bomb_won"] += int(reward)
 			_add_floater(Vector2(C.lane_x(thrower.lane), C.LOUNGER_Y - 60.0 + beach_dy()), "Попал! +%d" % int(reward), Color(0.4, 1.0, 0.4))
 		# на месте взрыва — ник того, кто бросил
 		_add_floater(pos + Vector2(0, -C.BOMB_RADIUS * 0.6), "Бомба: %s" % thrower.display_name, Color(1, 0.6, 0.2))
@@ -797,6 +810,10 @@ func _eliminate(s: Node2D, floater_text: String, player_message: String, killer:
 		if killer.in_water():
 			steal = C.STREAK_STEAL_STEPS_RICH if s.streak_mult() >= C.STREAK_STEAL_RICH else C.STREAK_STEAL_STEPS
 	death_marks.append({"lane": s.lane, "x": s.position.x, "off": s.position.y - wall_y})
+	s.stats["deaths"] += 1
+	s.stats["causes"][floater_text] = s.stats["causes"].get(floater_text, 0) + 1
+	if killer:
+		killer.stats["kills_bomb" if floater_text == "Бум!" else "kills_rocket"] += 1
 	var lost: float = s.die()
 	if steal > 0:
 		killer.add_streak_steps(steal)
@@ -824,17 +841,18 @@ func _update_rocket_ui() -> void:
 		rocket_button.text = "Ракет %d/%d" % [player.rockets, C.ROCKET_MAX]
 		rocket_button.disabled = true
 	else:
-		rocket_button.text = "Ракета −%d" % C.ROCKET_COST
-		rocket_button.disabled = player.score < C.ROCKET_COST
+		rocket_button.text = "Ракета −%d" % rocket_cost()
+		rocket_button.disabled = player.score < rocket_cost()
 
 
 func _on_buy_rocket() -> void:
-	if player.rockets >= C.ROCKET_MAX or player.score < C.ROCKET_COST:
+	if player.rockets >= C.ROCKET_MAX or player.score < rocket_cost():
 		return
-	player.score -= C.ROCKET_COST
+	player.score -= rocket_cost()
+	player.stats["rocket_spent"] += rocket_cost()
 	player.rockets += 1
 	sfx.play("buy", 0.0, 0.0)
-	_add_floater(Vector2(C.lane_x(player.lane), C.LOUNGER_Y - 60.0 + beach_dy()), "Ракета! −%d" % C.ROCKET_COST, Color(1, 0.6, 0.3))
+	_add_floater(Vector2(C.lane_x(player.lane), C.LOUNGER_Y - 60.0 + beach_dy()), "Ракета! −%d" % rocket_cost(), Color(1, 0.6, 0.3))
 
 
 ## Выстрел ракетой вбок (dir = −1 влево, +1 вправо) — только из воды.
@@ -846,6 +864,7 @@ func _fire_rocket(s: Node2D, dir: float) -> void:
 		sfx.play("no_ammo", 0.0, 0.0)
 		return
 	s.rockets -= 1
+	s.stats["rockets"] += 1
 	var start := s.position + Vector2(dir * 45.0, 0.0)
 	start.x = C.wrap_x(start.x)
 	rocket_shots.append({"pos": start, "dir": dir, "owner": s, "path": 45.0})
@@ -876,13 +895,27 @@ func bot_prey(bot: Node2D) -> Node2D:
 	return best
 
 
+## Награда стрелку: очки сразу в счёт, всплывающая надпись над ним.
+func _weapon_reward(s: Node2D, amount: int, text: String) -> void:
+	if amount <= 0:
+		return
+	s.score += amount
+	s.stats["rocket_won"] = s.stats.get("rocket_won", 0) + amount
+	_add_floater(s.position + Vector2(0, -70), text % amount, Color(0.4, 1.0, 0.4))
+
+
+## Столько секунд текущего дохода серфера (зона × ставка × серия).
+func _income_reward(s: Node2D, seconds: float) -> int:
+	return int(points_mult_at(s.position.y) * points_rate * s.streak_mult() * seconds)
+
+
 ## Боты стреляют ракетами: в соперника — с упреждением (куда он доплывёт, пока летит ракета),
 ## выбирая самого ценного; в кусающую акулу на своей линии — для защиты.
 func _bot_rockets(delta: float) -> void:
 	for bot in surfers:
 		if bot == player or not bot.in_water() or bot.rockets <= 0:
 			continue
-		var chance := C.BOT_ROCKET_CHANCE * (2.0 if bot.persona == "hunter" else 1.0)
+		var chance: float = C.BOT_ROCKET_CHANCE_HUNTER if bot.persona == "hunter" else C.BOT_ROCKET_CHANCE
 		if randf() >= chance * delta:
 			continue
 		var best_dir := 0.0
@@ -919,8 +952,9 @@ func _bot_buy_rockets() -> void:
 		if not bot.is_bot or not bot.is_alive() or bot.in_water() or bot.rockets >= C.ROCKET_MAX:
 			continue
 		var reserve := 1.0 if bot.persona == "hunter" else 3.0
-		if bot.score >= C.ROCKET_COST * reserve:
-			bot.score -= C.ROCKET_COST
+		if bot.score >= rocket_cost() * reserve:
+			bot.score -= rocket_cost()
+			bot.stats["rocket_spent"] += rocket_cost()
 			bot.rockets += 1
 
 
@@ -981,18 +1015,23 @@ func _update_rockets(delta: float) -> void:
 				sharks.erase(sh)
 				sh.queue_free()
 				_add_floater(pos + Vector2(0, -50), "Акула сбита!", Color(1, 0.6, 0.3))
+				shooter.stats["sharks_shot"] += 1
+				_weapon_reward(shooter, _income_reward(shooter, C.SHARK_KILL_SECONDS), "Акула! +%d")
 				hit = true
 				break
 		if not hit and big_shark and big_shark.is_jumping() and big_shark.in_hit_zone(pos):
 			big_shark.queue_free()
 			big_shark = null
 			_add_floater(pos + Vector2(0, -80), "Большая акула сбита!", Color(1, 0.6, 0.3))
+			shooter.stats["sharks_shot"] += 1
+			_weapon_reward(shooter, _income_reward(shooter, C.BIG_SHARK_KILL_SECONDS), "Большая акула! +%d")
 			hit = true
 		if not hit:
 			for s in surfers:
 				if s != shooter and s.in_water() and C.ring_dist(s.position, pos) < C.ROCKET_HIT:
-					_weapon_kill_mult(shooter, s)  # надписи «Лидер сбит!» / «Месть!»
-					_eliminate(s, "Ракета!", "Тебя сбил ракетой\n%s!" % shooter.display_name, shooter)
+					var kill_mult := _weapon_kill_mult(shooter, s)  # заодно надписи «Лидер сбит!» / «Месть!»
+					if _eliminate(s, "Ракета!", "Тебя сбил ракетой\n%s!" % shooter.display_name, shooter):
+						_weapon_reward(shooter, int(by_rate(C.ROCKET_KILL_REWARD) * kill_mult), "Сбит! +%d")
 					hit = true
 					break
 		if hit:
@@ -1045,11 +1084,14 @@ func _update_pickups(delta: float) -> void:
 func _collect(pk: Node2D, s: Node2D) -> void:
 	if pk.kind == "trophy":
 		s.invuln = C.TROPHY_INVULN
+		s.stats["trophies"] += 1
 		_add_floater(pk.position, "%s: бессмертие %d с!" % [s.display_name, int(C.TROPHY_INVULN)], Color(1, 0.9, 0.3))
 		sfx.play("trophy", sfx.vol_for(s == player), 0.0)
 	else:
 		var reward := chest_reward()
 		s.score += reward
+		s.stats["chest"] += reward
+		s.stats["chests"] += 1
 		_add_floater(pk.position, "%s +%d" % [s.display_name, reward], Color(1, 0.85, 0.2))
 		sfx.play("coins", sfx.vol_for(s == player))
 	_remove_pickup(pk)
@@ -1065,6 +1107,24 @@ func _remove_pickup(pk: Node2D) -> void:
 		trophy_timer = randf_range(C.TROPHY_INTERVAL[0], C.TROPHY_INTERVAL[1])
 	pickups.erase(pk)
 	pk.queue_free()
+
+
+## Статистика раунда в консоль: для настройки экономики (откуда очки, сколько ушло на оружие).
+func _print_round_stats(ranking: Array) -> void:
+	print("=== ИТОГИ РАУНДА: статистика очков (оружие = награды бомб и ракет; доля от всех заработанных очков) ===")
+	for i in ranking.size():
+		var s = ranking[i]
+		var st: Dictionary = s.stats
+		print("%d. %s%s | счёт %d | зоны %d | сундуки %d (%d шт) | бомбы +%d −%d (%d бросков, %d убийств) | ракеты +%d −%d (%d выстрелов, %d убийств, %d акул) | гибели %d %s | макс. серия x%s | в воде %d с | кубки %d" % [
+			i + 1, s.display_name, " [" + s.persona + "]" if s.is_bot else "", int(s.score), int(st["zone"]),
+			st["chest"], st["chests"], st["bomb_won"], st["bomb_spent"], st["bombs"], st["kills_bomb"],
+			st.get("rocket_won", 0), st["rocket_spent"], st["rockets"], st["kills_rocket"], st["sharks_shot"],
+			st["deaths"], str(st["causes"]), String.num(st["max_streak"], 2), int(st["water_time"]), st["trophies"]])
+		var earned: float = st["zone"] + st["chest"] + st["bomb_won"] + st.get("rocket_won", 0)
+		if earned > 0.0:
+			print("   доли: зоны %d%% | сундуки %d%% | оружие %d%%" % [
+				int(st["zone"] / earned * 100.0), int(st["chest"] / earned * 100.0),
+				int((st["bomb_won"] + st.get("rocket_won", 0)) / earned * 100.0)])
 
 
 func _end_round() -> void:
@@ -1094,6 +1154,9 @@ func _end_round() -> void:
 	if int(ranking[0].score) > 0:
 		winner_lane = ranking[0].lane
 	result_label.text = "\n".join(lines)
+	_print_round_stats(ranking)
+	if OS.get_cmdline_user_args().has("autoround"):
+		start_round.call_deferred()  # для замеров: следующий раунд сразу, без кнопки
 	result_panel.show()
 	countdown_label.hide()
 	_update_coins_label()

@@ -13,7 +13,7 @@ var bot_time := 3.0  # через сколько секунд предмет м�
 func _ready() -> void:
 	z_index = 3
 	scale = Vector2(C.ART_SCALE, C.ART_SCALE)  # фигура задана для поля 720×1280
-	bot_time = randf_range(2.0, 9.0)
+	bot_time = randf_range(C.BOT_CHEST_TIME[0], C.BOT_CHEST_TIME[1])
 	life = C.TROPHY_LIFE if kind == "trophy" else C.CHEST_LIFE
 
 

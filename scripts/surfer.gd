@@ -47,6 +47,10 @@ var bot_greed := 0.5
 var persona := ""            # характер бота (см. BOT_PERSONAS в cfg.gd)
 var bot_dodge_look := 0.0    # таймер проверки «пора уворачиваться рывком»
 var nemesis: Node2D = null   # кто убил этого серфера оружием в последний раз (для мести)
+# Статистика раунда: откуда пришли и куда ушли очки (печатается в конце раунда, для настройки экономики)
+var stats := {"zone": 0.0, "chest": 0, "bomb_won": 0, "bomb_spent": 0, "bombs": 0, "rocket_spent": 0,
+	"rockets": 0, "kills_bomb": 0, "kills_rocket": 0, "sharks_shot": 0, "deaths": 0, "causes": {},
+	"max_streak": 1.0, "water_time": 0.0, "trophies": 0, "chests": 0}
 
 var _font: Font
 
@@ -260,7 +264,11 @@ func tick(delta: float) -> void:
 		streak_t += delta
 		if streak_mult() > old_streak:
 			game.on_streak_up(self)
-		score += mult * game.points_rate * streak_mult() * delta
+		var income: float = mult * game.points_rate * streak_mult() * delta
+		score += income
+		stats["zone"] += income
+		stats["water_time"] += delta
+		stats["max_streak"] = maxf(stats["max_streak"], streak_mult())
 	queue_redraw()
 
 
