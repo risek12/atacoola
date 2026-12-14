@@ -7,8 +7,11 @@ const SfxScript = preload("res://scripts/sfx.gd")
 const SharkScript = preload("res://scripts/shark.gd")
 const ChestScript = preload("res://scripts/chest.gd")
 const BigSharkScript = preload("res://scripts/big_shark.gd")
+const NetMenuScript = preload("res://scripts/net_menu.gd")
+const RoundStatsScript = preload("res://scripts/round_stats.gd")
 
-enum State { COUNTDOWN, PLAYING, RESULTS }
+## LOBBY — меню или комната ожидания (раунда нет).
+enum State { COUNTDOWN, PLAYING, RESULTS, LOBBY }
 
 var state: int = State.COUNTDOWN
 var countdown := 3.0
@@ -62,6 +65,24 @@ var player: Node2D
 var overlay: Node2D
 var beach_layer: Node2D
 var font: Font
+var menu: CanvasLayer     # экран подключения и комната ожидания (scripts/net_menu.gd)
+var ping_label: Label
+
+# Онлайн, сервер
+var humans := {}          # peer_id → ник подключённого игрока
+var round_peers: Array = []  # peer_id по мировым дорожкам текущего раунда (0 — бот)
+var _events: Array = []   # звуки, надписи и эффекты за этот кадр — уйдут клиентам со снимком
+var _send_timer := 0.0
+var _lobby_timer := 0.0
+var _next_id := 1         # номера акул и сундуков, чтобы клиенты их различали
+# Онлайн, клиент
+var my_world_lane := -1   # моя дорожка в мире сервера (−1 — я не в раунде)
+var lane_shift := 0       # на сколько дорожек сдвинуть мир, чтобы я оказался в центре
+var wall_target := C.WALL_START_Y  # вал по последнему снимку (на экране подтягивается плавно)
+var _y_send_timer := 0.0
+var _shark_nodes := {}    # номер акулы → узел
+var _pickup_nodes := {}   # номер сундука/кубка → узел
+var rs = RoundStatsScript.new()  # статистика раунда для баланса (scripts/round_stats.gd)
 
 @onready var countdown_label: Label = $HUD/CountdownLabel
 @onready var timer_label: Label = $HUD/TimerLabel
@@ -87,38 +108,97 @@ func _ready() -> void:
 	beach_layer.z_index = 5  # над морем, акулами и плывущими серферами; серферы на пляже — ещё выше
 	add_child(beach_layer)
 	beach_layer.draw.connect(_draw_beach)
-	restart_button.pressed.connect(start_round)
+	restart_button.pressed.connect(_on_restart)
 	restart_button.pressed.connect(sfx.play.bind("click"))
 	bomb_button.pressed.connect(_on_bomb_button)
 	rocket_button.pressed.connect(_on_buy_rocket)
 	_load_coins()
-	start_round()
+	_update_zones()
+	ping_label = Label.new()
+	ping_label.position = Vector2(24, 96)
+	ping_label.add_theme_font_size_override("font_size", 30)
+	ping_label.add_theme_color_override("font_outline_color", Color.BLACK)
+	ping_label.add_theme_constant_override("outline_size", 8)
+	$HUD.add_child(ping_label)
+	if Net.is_server():
+		multiplayer.peer_disconnected.connect(_on_peer_left)
+		state = State.LOBBY
+		countdown_label.hide()
+		return
+	menu = NetMenuScript.new()
+	add_child(menu)
+	menu.play_offline.connect(_on_play_offline)
+	menu.play_online.connect(_on_play_online)
+	menu.start_round.connect(func(): _net_start.rpc_id(1))
+	menu.leave.connect(_on_leave)
+	Net.connected.connect(_on_net_connected)
+	Net.connect_failed.connect(func(): _back_to_menu("Не удалось подключиться. Проверь адрес и что сервер запущен."))
+	Net.disconnected.connect(func(): _back_to_menu("Связь с сервером пропала"))
+	state = State.LOBBY
+	countdown_label.hide()
+	var args := OS.get_cmdline_user_args()
+	if args.has("autoround"):
+		_on_play_offline()
+	# для проверки на одном компьютере: Atacoola.exe -- --connect localhost --nick Вася
+	var ci := args.find("--connect")
+	if ci >= 0 and ci + 1 < args.size():
+		var ni := args.find("--nick")
+		_on_play_online(args[ni + 1] if ni >= 0 and ni + 1 < args.size() else "Тест", args[ci + 1])
+		if args.has("--autostart"):
+			Net.connected.connect(func(): _net_start.rpc_id(1), CONNECT_ONE_SHOT)
 
 
 var leader: Node2D = null  # у кого больше всех очков — носит корону
 
 
-func start_round() -> void:
+## Убрать всё от прошлого раунда.
+func _clear_round() -> void:
 	for s in surfers:
 		s.queue_free()
 	for sh in sharks:
 		sh.queue_free()
 	for pk in pickups:
 		pk.queue_free()
+	if big_shark:
+		big_shark.queue_free()
+		big_shark = null
 	pickups.clear()
 	rocket_shots.clear()
 	surfers.clear()
 	sharks.clear()
+	_shark_nodes.clear()
+	_pickup_nodes.clear()
 	death_marks.clear()
 	floaters.clear()
 	sparks.clear()
+	bombs.clear()
+	tornadoes.clear()
+	strikes.clear()
+	flashes.clear()
+	player = null
+	leader = null
+
+
+func start_round() -> void:
+	_clear_round()
+	if Net.is_server():
+		_assign_lanes()
 
 	for i in C.LANES:
 		var s := SurferScript.new()
-		s.setup(self, i, i != C.PLAYER_LANE)
+		var pid: int = round_peers[i] if Net.is_server() else 0
+		var human: bool = pid != 0 if Net.is_server() else i == C.PLAYER_LANE
+		s.setup(self, i, not human)
 		add_child(s)
 		surfers.append(s)
-		if i == C.PLAYER_LANE:
+		if Net.is_server():
+			s.peer_id = pid
+			s.net_driven = human
+			if human:
+				s.display_name = humans[pid]
+			elif i == C.PLAYER_LANE:
+				s.display_name = "Бот Дима"  # в одиночной игре здесь «ТЫ»
+		elif human:
 			player = s
 	# характеры ботов — по одному каждого, в случайном порядке
 	var personas := C.BOT_PERSONAS.duplicate()
@@ -155,14 +235,27 @@ func start_round() -> void:
 	winner_lane = -1
 	state = State.COUNTDOWN
 	countdown = 3.0
+	rs.begin(self)
 	result_panel.hide()
 	countdown_label.add_theme_font_size_override("font_size", 165)
 	countdown_label.show()
 	_update_coins_label()
+	if Net.is_server():
+		var names := []
+		for s in surfers:
+			names.append(s.display_name)
+		_net_setup.rpc(names, round_peers)
+		print("=== РАУНД: ", names, " ===")
 
 
 func _process(delta: float) -> void:
 	time_passed += delta
+	if Net.is_server():
+		_server_process(delta)
+		return
+	if Net.is_client():
+		_client_process(delta)
+		return
 	match state:
 		State.COUNTDOWN:
 			countdown -= delta
@@ -184,7 +277,11 @@ func _process(delta: float) -> void:
 				sfx.play("tick_final", -4.0, 0.0)
 		State.RESULTS:
 			_update_fireworks(delta)
+	_update_view(delta)
 
+
+## Камера, эффекты, надписи и кнопки — общее для одиночной игры и клиента.
+func _update_view(delta: float) -> void:
 	if message_timer > 0.0:
 		message_timer -= delta
 		if message_timer <= 0.0 and state == State.PLAYING:
@@ -201,10 +298,17 @@ func _process(delta: float) -> void:
 	bomb_button.position.y = 1641.0 + beach_dy()  # кнопки едут вместе с пляжем
 	rocket_button.position.y = 1641.0 + beach_dy()
 	_update_rocket_ui()
+	ping_label.visible = Net.is_client() and Net.ping_ms >= 0.0
+	if ping_label.visible:
+		ping_label.text = "Пинг %d мс" % roundi(Net.ping_ms)
+		var good := Color(0.6, 1, 0.6) if Net.ping_ms < 100.0 else Color(1, 0.85, 0.3)
+		ping_label.add_theme_color_override("font_color", good if Net.ping_ms < 180.0 else Color(1, 0.4, 0.3))
 
 
 func _unhandled_input(event: InputEvent) -> void:
 	if state != State.PLAYING:
+		return
+	if player == null:
 		return
 	if aiming:
 		_aim_input(event)  # прицеливание работает и после гибели
@@ -217,7 +321,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			var p: Vector2 = (make_input_local(event) as InputEventMouseButton).position
 			for pk in pickups:
 				if pk.visible and p.distance_to(pk.position) < 90.0:
-					_collect(pk, player)
+					_act("pickup", pk)
 					return
 			touch_down = true
 			touch_start = event.position
@@ -225,12 +329,12 @@ func _unhandled_input(event: InputEvent) -> void:
 			swiped = false
 			touch_on_beach = player.in_water() and p.y > C.SHORE_Y + beach_dy()
 			if touch_on_beach:
-				player.press_back()  # палец на пляже — к берегу
+				_act("press_back")  # палец на пляже — к берегу
 			else:
-				player.press()       # палец на море — к валу (на пляже — бег к воде)
+				_act("press")       # палец на море — к валу (на пляже — бег к воде)
 		else:
 			touch_down = false
-			player.release()
+			_act("release")
 	elif event is InputEventMouseMotion and touch_down and not swiped:
 		# свайп: быстро провёл пальцем вверх/вниз — рывок, влево/вправо — ракета
 		var d: Vector2 = event.position - touch_start
@@ -238,28 +342,28 @@ func _unhandled_input(event: InputEvent) -> void:
 			if absf(d.y) >= C.SWIPE_MIN_DIST and absf(d.y) > absf(d.x):
 				swiped = true
 				if d.y < 0.0:
-					player.dash(-1.0)  # вверх — рывок вперёд
+					_act("dash", -1.0)  # вверх — рывок вперёд
 				else:
-					player.dash(1.0)   # вниз — рывок назад
-					player.release()   # и больше не гребём вперёд
+					_act("dash", 1.0)   # вниз — рывок назад
+					_act("release")     # и больше не гребём вперёд
 			elif absf(d.x) >= C.SWIPE_MIN_DIST and absf(d.x) > absf(d.y):
 				swiped = true
-				_fire_rocket(player, signf(d.x))
+				_act("rocket", signf(d.x))
 	elif event is InputEventKey and not event.echo:
 		# клавиатура — для проверки на компьютере: пробел — плыть, ↑/W и ↓/S — рывки, ←/A и →/D — ракеты
 		if event.keycode == KEY_SPACE:
 			if event.pressed:
-				player.press()
+				_act("press")
 			else:
-				player.release()
+				_act("release")
 		elif event.pressed and (event.keycode == KEY_UP or event.keycode == KEY_W):
-			player.dash(-1.0)
+			_act("dash", -1.0)
 		elif event.pressed and (event.keycode == KEY_DOWN or event.keycode == KEY_S):
-			player.dash(1.0)
+			_act("dash", 1.0)
 		elif event.pressed and (event.keycode == KEY_LEFT or event.keycode == KEY_A):
-			_fire_rocket(player, -1.0)
+			_act("rocket", -1.0)
 		elif event.pressed and (event.keycode == KEY_RIGHT or event.keycode == KEY_D):
-			_fire_rocket(player, 1.0)
+			_act("rocket", 1.0)
 
 
 # ---------------- Раунд ----------------
@@ -281,6 +385,7 @@ func _update_round(delta: float) -> void:
 	for s in surfers:
 		s.tick(delta)
 	_update_leader()
+	rs.tick(delta)
 	_bot_buy_rockets()
 	for sh in sharks.duplicate():
 		sh.tick(delta)
@@ -326,10 +431,11 @@ func _update_leader() -> void:
 	if best == null or best == leader:
 		return
 	if leader == null or best.score > leader.score:
+		rs.on_leader(best, leader)
 		leader = best
-		if leader == player and state == State.PLAYING:
-			_add_floater(player.position + Vector2(0, -120), "Ты лидер!", Color(1, 0.85, 0.2))
-			sfx.play("leader")
+		if _is_human(leader) and state == State.PLAYING:
+			_add_floater(leader.position + Vector2(0, -120), "Ты лидер!", Color(1, 0.85, 0.2), leader)
+			snd_me(leader, "leader", 0.0, 0.05)
 
 
 ## Серфер воскрес — убираем метку его прошлой гибели.
@@ -339,17 +445,18 @@ func on_respawn(s: Node2D) -> void:
 
 ## Серия выросла — подсказываем игроку.
 func on_streak_up(s: Node2D) -> void:
-	if s == player:
-		sfx.play("streak", 0.0, 0.0)
-		_add_floater(s.position + Vector2(0, -90), "Серия ×%s!" % String.num(s.streak_mult(), 2), Color(1, 0.75, 0.2))
+	if _is_human(s):
+		snd_me(s, "streak")
+		_add_floater(s.position + Vector2(0, -90), "Серия ×%s!" % String.num(s.streak_mult(), 2), Color(1, 0.75, 0.2), s)
 
 
 ## Рывок: брызги в стороны.
 func on_dash(s: Node2D) -> void:
-	sfx.play("dash", sfx.vol_for(s == player))
-	for k in 12:
-		var vel := Vector2(randf_range(-1.0, 1.0) * 260.0, randf_range(-80.0, 80.0) + s.dash_v * 0.15)
-		sparks.append({"pos": s.position, "vel": vel, "life": 0.35, "color": Color(0.85, 0.97, 1.0)})
+	# клиент живого игрока уже показал свой рывок сам — ему не повторяем
+	var mine: Node2D = s if s.net_driven else null
+	s.stats["dashes"] += 1
+	snd("dash", s, 0.0, 0.05, mine)
+	fx("dash", s.position, s.dash_v, mine)
 
 
 # ---------------- Золотая зона (всегда x256) ----------------
@@ -384,7 +491,8 @@ func _update_gold(delta: float) -> void:
 	if not gold_times.is_empty() and round_time >= gold_times[0]:
 		gold_times.pop_front()
 		gold_timer = C.GOLD_DURATION
-		sfx.play("gold", 0.0, 0.0)
+		rs.count("Золотая зона")
+		snd("gold", null, 0.0, 0.0)
 		var room := C.SHORE_Y - wall_y - gold_height()
 		gold_off = randf_range(0.0, maxf(room, 0.0))
 		_add_floater(Vector2(C.W * 0.5, wall_y + gold_off + gold_height() * 0.5), "ЗОЛОТАЯ ЗОНА x%d!" % C.GOLD_POINTS, C.GOLD_COLOR)
@@ -425,7 +533,8 @@ func _update_tornadoes(delta: float, progress: float) -> void:
 		# поле кольцевое: торнадо появляется в случайном месте полосы и проходит один круг
 		var dir := 1.0 if randf() < 0.5 else -1.0
 		tornadoes.append({"x": randf_range(0.0, C.W), "dir": dir, "warn": C.TORNADO_WARN, "path": 0.0})
-		sfx.play("tornado_warn", -10.0)
+		rs.count("Торнадо")
+		snd("tornado_warn", null, -10.0)
 	# полёт и гибель тех, кого задело
 	var ty := tornado_y()
 	for t in tornadoes.duplicate():
@@ -451,9 +560,9 @@ func _update_big_shark(delta: float) -> void:
 		if phase != big_phase:
 			big_phase = phase
 			if phase == "warn":
-				sfx.play("big_warn", -4.0, 0.0)
+				snd("big_warn", null, -4.0, 0.0)
 			elif phase == "jump":
-				sfx.play("big_jump", 0.0, 0.0)
+				snd("big_jump", null, 0.0, 0.0)
 		if big_shark.is_jumping():
 			for s in surfers:
 				if s.in_water() and big_shark.in_hit_zone(s.position):
@@ -475,6 +584,7 @@ func _update_big_shark(delta: float) -> void:
 	big_shark = BigSharkScript.new()
 	add_child(big_shark)
 	big_shark.setup(self, _pick_weighted(weights), randf() < 0.5)
+	rs.count("Большая акула")
 
 ## Для ботов: большая акула рядом (видна тень, скоро прыжок или прыгает).
 func big_shark_near(pos: Vector2, dist: float) -> bool:
@@ -504,7 +614,8 @@ func _update_lightning(delta: float) -> void:
 			target.y = clampf(target.y, area.x, area.y)
 			target.x = C.wrap_x(target.x)
 		strikes.append({"target": target, "t": 0.0})
-		sfx.play("zap", -8.0)
+		rs.count("Молния")
+		snd("zap", null, -8.0)
 	# удары
 	for st in strikes.duplicate():
 		st["t"] += delta
@@ -515,11 +626,8 @@ func _update_lightning(delta: float) -> void:
 		for s in surfers:
 			if s.in_water() and C.ring_dist(s.position, pos) < C.LIGHTNING_RADIUS:
 				_eliminate(s, "Бах!", "Тебя ударило\nмолнией!")
-		flashes.append({"target": pos, "life": 0.3})
-		sfx.play("thunder", -3.0)
-		for k in 20:  # искры
-			var vel := Vector2.from_angle(TAU * k / 20.0) * randf_range(150.0, 350.0)
-			sparks.append({"pos": pos, "vel": vel, "life": 0.5, "color": C.LIGHTNING_COLOR})
+		snd("thunder", null, -3.0)
+		fx("lightning", pos)
 	for f in flashes.duplicate():
 		f["life"] -= delta
 		if f["life"] <= 0.0:
@@ -539,7 +647,7 @@ func lightning_threat_y(pos: Vector2) -> float:
 
 ## Кнопка видна, пока игрок сидит на лежаке или погиб (тогда бросок дороже).
 func _update_bomb_button() -> void:
-	var show_it: bool = state == State.PLAYING and (player.on_lounger() or not player.is_alive())
+	var show_it: bool = state == State.PLAYING and player != null and (player.on_lounger() or not player.is_alive())
 	bomb_button.visible = show_it
 	if not show_it:
 		aiming = false
@@ -595,7 +703,7 @@ func _aim_input(event: InputEvent) -> void:
 			aim_held = false
 			if _aim_ok(aim_pos):
 				aiming = false
-				_throw_bomb(player, aim_pos)
+				_act("bomb", aim_pos)
 			else:
 				_add_floater(aim_pos, "Только в море!", Color(0.9, 0.9, 0.9))
 
@@ -614,9 +722,10 @@ func _throw_bomb(thrower: Node2D, target: Vector2) -> void:
 	thrower.stats["bomb_spent"] += cost
 	thrower.stats["bombs"] += 1
 	thrower.bomb_cd = C.BOMB_COOLDOWN
+	rs.on_buy(thrower, "бомба", cost)
 	target.x = C.wrap_x(target.x)  # поле кольцевое
 	bombs.append({"target": target, "t": 0.0, "reward": cost * mult, "thrower": thrower})
-	sfx.play("bomb_throw", sfx.vol_for(thrower == player) + 2.0)
+	snd("bomb_throw", thrower, 2.0)
 	_add_floater(Vector2(C.lane_x(thrower.lane), C.LOUNGER_Y - 60.0 + beach_dy()), "−%d" % cost, Color(1, 0.6, 0.3))
 
 
@@ -663,21 +772,23 @@ func _update_bombs(delta: float) -> void:
 		var pos: Vector2 = b["target"]
 		var thrower: Node2D = b["thrower"]
 		var reward := 0.0
+		var hit := false
 		for s in surfers:
 			if s != thrower and s.in_water() and C.ring_dist(s.position, pos) < C.BOMB_RADIUS:
 				var mult := _weapon_kill_mult(thrower, s)
 				if _eliminate(s, "Бум!", "Тебя подорвал\n%s!" % thrower.display_name, thrower):
 					reward += b["reward"] * mult
+					hit = true
+		if hit:
+			thrower.stats["bomb_hits"] += 1
 		if reward > 0.0:
 			thrower.score += int(reward)
 			thrower.stats["bomb_won"] += int(reward)
 			_add_floater(Vector2(C.lane_x(thrower.lane), C.LOUNGER_Y - 60.0 + beach_dy()), "Попал! +%d" % int(reward), Color(0.4, 1.0, 0.4))
 		# на месте взрыва — ник того, кто бросил
 		_add_floater(pos + Vector2(0, -C.BOMB_RADIUS * 0.6), "Бомба: %s" % thrower.display_name, Color(1, 0.6, 0.2))
-		for k in 28:  # вспышка взрыва
-			var vel := Vector2.from_angle(TAU * k / 28.0) * randf_range(120.0, 300.0)
-			sparks.append({"pos": pos, "vel": vel, "life": 0.6, "color": Color(1.0, randf_range(0.3, 0.7), 0.1)})
-		sfx.play("explosion", -2.0)
+		fx("bomb", pos)
+		snd("explosion", null, -2.0)
 
 
 ## Множитель очков в точке: зона x1…x128, а внутри золотой зоны — всегда x256.
@@ -745,9 +856,12 @@ func _spawn_sharks(delta: float) -> void:
 		return  # все квоты заполнены
 	shark_timer = by_difficulty(C.SHARK_SPAWN_INTERVAL) * randf_range(0.7, 1.3)
 	var sh := SharkScript.new()
+	sh.net_id = _next_id
+	_next_id += 1
 	add_child(sh)
 	sh.setup(self, best_zone, randf_range(0.15, 0.85), randf() < 0.5)
 	sharks.append(sh)
+	rs.count("Акула", false)
 
 
 func _check_bites() -> void:
@@ -777,32 +891,31 @@ func _weapon_kill_mult(killer: Node2D, victim: Node2D) -> float:
 	if victim == leader:
 		mult *= C.LEADER_REWARD_MULT
 		_add_floater(victim.position + Vector2(0, -150), "Лидер сбит!", Color(1, 0.85, 0.2))
-		sfx.play("leader", sfx.vol_for(killer == player))
+		snd("leader", killer)
 	if killer.nemesis == victim:
 		mult *= C.REVENGE_REWARD_MULT
 		killer.nemesis = null
 		_add_floater(victim.position + Vector2(0, -100), "Месть!", Color(1, 0.35, 0.3))
-		sfx.play("revenge", sfx.vol_for(killer == player))
+		snd("revenge", killer)
 	return mult
 
 
 ## Звук гибели: по причине (у взрывов и молнии свой звук уже прозвучал) и отдельный — если погиб игрок.
 func _death_sound(s: Node2D, cause: String) -> void:
-	var v: float = sfx.vol_for(s == player)
 	match cause:
 		"Ам!", "Ам!!!":
-			sfx.play("bite", v)
+			snd("bite", s)
 		"Вжух!":
-			sfx.play("tornado_hit", v)
+			snd("tornado_hit", s)
 		"Смыло!":
-			sfx.play("splash", v)
-	if s == player:
-		sfx.play("player_die", 0.0, 0.0)
+			snd("splash", s)
+	snd_me(s, "player_die")
 
 
 ## Гибель серфера. killer — кто убил оружием (для мести). Возвращает false, если серфер бессмертен.
 func _eliminate(s: Node2D, floater_text: String, player_message: String, killer: Node2D = null) -> bool:
 	if s.is_invulnerable():
+		rs.on_save(s)
 		return false  # бессмертие от кубка или рывка — никакие угрозы не страшны
 	var steal := 0  # сколько ступеней серии заберёт убийца
 	if killer:
@@ -810,21 +923,31 @@ func _eliminate(s: Node2D, floater_text: String, player_message: String, killer:
 		if killer.in_water():
 			steal = C.STREAK_STEAL_STEPS_RICH if s.streak_mult() >= C.STREAK_STEAL_RICH else C.STREAK_STEAL_STEPS
 	death_marks.append({"lane": s.lane, "x": s.position.x, "off": s.position.y - wall_y})
+	rs.on_death(s, floater_text, killer)
 	s.stats["deaths"] += 1
 	s.stats["causes"][floater_text] = s.stats["causes"].get(floater_text, 0) + 1
+	var loot := 0
 	if killer:
 		killer.stats["kills_bomb" if floater_text == "Бум!" else "kills_rocket"] += 1
+		loot = int(s.score * C.LOOT_SHARE)  # добыча: часть счёта жертвы уходит убийце
+		if loot > 0:
+			s.score -= loot
+			killer.score += loot
+			s.stats["loot_lost"] = s.stats.get("loot_lost", 0) + loot
+			killer.stats["loot_won"] = killer.stats.get("loot_won", 0) + loot
+			var at: Vector2 = killer.position if killer.in_water() else Vector2(C.lane_x(killer.lane), C.LOUNGER_Y - 110.0 + beach_dy())
+			_add_floater(at + Vector2(0, -40), "Добыча +%d" % loot, Color(1, 0.85, 0.2))
 	var lost: float = s.die()
+	s.stats["death_penalty"] += lost
 	if steal > 0:
 		killer.add_streak_steps(steal)
 	_death_sound(s, floater_text)
-	var text := floater_text if lost < 1.0 else "%s −%d" % [floater_text, int(lost)]
+	var text := floater_text if lost + loot < 1.0 else "%s −%d" % [floater_text, int(lost) + loot]
 	_add_floater(s.position, text, Color(1, 0.3, 0.3))
-	if s == player:
-		if s.lives > 0:
-			_show_message("%s\nВозврат через %d с" % [player_message, int(C.RESPAWN_DELAY)], 2.0)
-		else:
-			_show_message("%s\nЖизни кончились" % player_message, 2.5)
+	if s.lives > 0:
+		msg_to(s, "%s\nВозврат через %d с" % [player_message, int(C.RESPAWN_DELAY)], 2.0)
+	else:
+		msg_to(s, "%s\nЖизни кончились" % player_message, 2.5)
 	return true
 
 
@@ -832,6 +955,10 @@ func _eliminate(s: Node2D, floater_text: String, player_message: String, killer:
 
 ## Кнопка «Ракета» видна, пока игрок на пляже или на лежаке.
 func _update_rocket_ui() -> void:
+	rockets_label.visible = player != null
+	if player == null:
+		rocket_button.visible = false
+		return
 	rockets_label.text = "Ракеты: %d/%d" % [player.rockets, C.ROCKET_MAX]
 	var on_land: bool = state == State.PLAYING and player.is_alive() and not player.in_water()
 	rocket_button.visible = on_land
@@ -846,13 +973,19 @@ func _update_rocket_ui() -> void:
 
 
 func _on_buy_rocket() -> void:
-	if player.rockets >= C.ROCKET_MAX or player.score < rocket_cost():
+	_act("buy")
+
+
+## Покупка ракеты на пляже (кнопкой игрока; на сервере — по просьбе клиента).
+func _buy_rocket(s: Node2D) -> void:
+	if not s.is_alive() or s.in_water() or s.rockets >= C.ROCKET_MAX or s.score < rocket_cost():
 		return
-	player.score -= rocket_cost()
-	player.stats["rocket_spent"] += rocket_cost()
-	player.rockets += 1
-	sfx.play("buy", 0.0, 0.0)
-	_add_floater(Vector2(C.lane_x(player.lane), C.LOUNGER_Y - 60.0 + beach_dy()), "Ракета! −%d" % rocket_cost(), Color(1, 0.6, 0.3))
+	s.score -= rocket_cost()
+	s.stats["rocket_spent"] += rocket_cost()
+	s.rockets += 1
+	rs.on_buy(s, "ракета", rocket_cost())
+	snd_me(s, "buy")
+	_add_floater(Vector2(C.lane_x(s.lane), C.LOUNGER_Y - 60.0 + beach_dy()), "Ракета! −%d" % rocket_cost(), Color(1, 0.6, 0.3), s)
 
 
 ## Выстрел ракетой вбок (dir = −1 влево, +1 вправо) — только из воды.
@@ -860,15 +993,15 @@ func _fire_rocket(s: Node2D, dir: float) -> void:
 	if not s.in_water():
 		return
 	if s.rockets <= 0:
-		_add_floater(s.position + Vector2(0, -60), "Нет ракет", Color(0.85, 0.85, 0.85))
-		sfx.play("no_ammo", 0.0, 0.0)
+		_add_floater(s.position + Vector2(0, -60), "Нет ракет", Color(0.85, 0.85, 0.85), s)
+		snd_me(s, "no_ammo")
 		return
 	s.rockets -= 1
 	s.stats["rockets"] += 1
 	var start := s.position + Vector2(dir * 45.0, 0.0)
 	start.x = C.wrap_x(start.x)
 	rocket_shots.append({"pos": start, "dir": dir, "owner": s, "path": 45.0})
-	sfx.play("rocket_launch", sfx.vol_for(s == player))
+	snd("rocket_launch", s)
 
 
 ## Насколько боту хочется сбить этого соперника: лидер и «враг» — втрое, разогнанная серия — тоже.
@@ -913,7 +1046,7 @@ func _income_reward(s: Node2D, seconds: float) -> int:
 ## выбирая самого ценного; в кусающую акулу на своей линии — для защиты.
 func _bot_rockets(delta: float) -> void:
 	for bot in surfers:
-		if bot == player or not bot.in_water() or bot.rockets <= 0:
+		if not bot.is_bot or not bot.in_water() or bot.rockets <= 0:
 			continue
 		var chance: float = C.BOT_ROCKET_CHANCE_HUNTER if bot.persona == "hunter" else C.BOT_ROCKET_CHANCE
 		if randf() >= chance * delta:
@@ -956,6 +1089,7 @@ func _bot_buy_rockets() -> void:
 			bot.score -= rocket_cost()
 			bot.stats["rocket_spent"] += rocket_cost()
 			bot.rockets += 1
+			rs.on_buy(bot, "ракета", rocket_cost())
 
 
 ## Для ботов: куда рвануть, если прямо сейчас что-то ударит. −1 — вверх, +1 — вниз, 0 — угрозы нет.
@@ -1035,10 +1169,9 @@ func _update_rockets(delta: float) -> void:
 					hit = true
 					break
 		if hit:
-			sfx.play("rocket_hit", sfx.vol_for(shooter == player) + 3.0)
-			for k in 16:  # взрыв
-				var vel := Vector2.from_angle(TAU * k / 16.0) * randf_range(120.0, 260.0)
-				sparks.append({"pos": pos, "vel": vel, "life": 0.5, "color": Color(1.0, randf_range(0.4, 0.8), 0.2)})
+			shooter.stats["rocket_hits"] += 1
+			snd("rocket_hit", shooter, 3.0)
+			fx("rocket", pos)
 		if hit or r["path"] >= C.ROCKET_RANGE:  # долетела до 2-й соседней дорожки
 			rocket_shots.erase(r)
 
@@ -1049,8 +1182,11 @@ func _spawn_pickup(kind: String) -> void:
 	var pk := ChestScript.new()
 	pk.kind = kind
 	pk.position = Vector2(randf_range(90.0, C.W - 90.0), randf_range(wall_y + 120.0, C.SHORE_Y - 60.0))
+	pk.net_id = _next_id
+	_next_id += 1
 	add_child(pk)
 	pickups.append(pk)
+	rs.count("Кубок" if kind == "trophy" else "Сундук", false)
 
 
 func _update_pickups(delta: float) -> void:
@@ -1071,7 +1207,7 @@ func _update_pickups(delta: float) -> void:
 		elif pk.age >= pk.bot_time:
 			var bots := surfers.filter(func(s): return s.is_bot and s.is_alive())
 			if bots.is_empty():
-				_remove_pickup(pk)
+				pass  # ботов нет (все места — живые игроки): предмет ждёт тапа до конца жизни
 			else:
 				var collectors := bots.filter(func(s): return s.persona == "collector")
 				if not collectors.is_empty() and randf() < C.BOT_COLLECTOR_SHARE:
@@ -1085,15 +1221,17 @@ func _collect(pk: Node2D, s: Node2D) -> void:
 	if pk.kind == "trophy":
 		s.invuln = C.TROPHY_INVULN
 		s.stats["trophies"] += 1
+		rs.on_pickup(s, "кубок", 0)
 		_add_floater(pk.position, "%s: бессмертие %d с!" % [s.display_name, int(C.TROPHY_INVULN)], Color(1, 0.9, 0.3))
-		sfx.play("trophy", sfx.vol_for(s == player), 0.0)
+		snd("trophy", s, 0.0, 0.0)
 	else:
 		var reward := chest_reward()
 		s.score += reward
 		s.stats["chest"] += reward
 		s.stats["chests"] += 1
+		rs.on_pickup(s, "сундук", reward)
 		_add_floater(pk.position, "%s +%d" % [s.display_name, reward], Color(1, 0.85, 0.2))
-		sfx.play("coins", sfx.vol_for(s == player))
+		snd("coins", s)
 	_remove_pickup(pk)
 
 
@@ -1109,24 +1247,6 @@ func _remove_pickup(pk: Node2D) -> void:
 	pk.queue_free()
 
 
-## Статистика раунда в консоль: для настройки экономики (откуда очки, сколько ушло на оружие).
-func _print_round_stats(ranking: Array) -> void:
-	print("=== ИТОГИ РАУНДА: статистика очков (оружие = награды бомб и ракет; доля от всех заработанных очков) ===")
-	for i in ranking.size():
-		var s = ranking[i]
-		var st: Dictionary = s.stats
-		print("%d. %s%s | счёт %d | зоны %d | сундуки %d (%d шт) | бомбы +%d −%d (%d бросков, %d убийств) | ракеты +%d −%d (%d выстрелов, %d убийств, %d акул) | гибели %d %s | макс. серия x%s | в воде %d с | кубки %d" % [
-			i + 1, s.display_name, " [" + s.persona + "]" if s.is_bot else "", int(s.score), int(st["zone"]),
-			st["chest"], st["chests"], st["bomb_won"], st["bomb_spent"], st["bombs"], st["kills_bomb"],
-			st.get("rocket_won", 0), st["rocket_spent"], st["rockets"], st["kills_rocket"], st["sharks_shot"],
-			st["deaths"], str(st["causes"]), String.num(st["max_streak"], 2), int(st["water_time"]), st["trophies"]])
-		var earned: float = st["zone"] + st["chest"] + st["bomb_won"] + st.get("rocket_won", 0)
-		if earned > 0.0:
-			print("   доли: зоны %d%% | сундуки %d%% | оружие %d%%" % [
-				int(st["zone"] / earned * 100.0), int(st["chest"] / earned * 100.0),
-				int((st["bomb_won"] + st.get("rocket_won", 0)) / earned * 100.0)])
-
-
 func _end_round() -> void:
 	state = State.RESULTS
 	for s in surfers:
@@ -1134,7 +1254,14 @@ func _end_round() -> void:
 		s.queue_redraw()
 	var ranking := surfers.duplicate()
 	ranking.sort_custom(func(a, b): return a.score > b.score)
+	rs.finish(ranking)
+	if Net.is_server():
+		return
+	_show_results(ranking)
 
+
+## Окно итогов, монеты за место, салют победителю (одиночная игра и клиент).
+func _show_results(ranking: Array) -> void:
 	var lines := PackedStringArray(["ИТОГИ РАУНДА", ""])
 	for i in ranking.size():
 		var s = ranking[i]
@@ -1154,7 +1281,6 @@ func _end_round() -> void:
 	if int(ranking[0].score) > 0:
 		winner_lane = ranking[0].lane
 	result_label.text = "\n".join(lines)
-	_print_round_stats(ranking)
 	if OS.get_cmdline_user_args().has("autoround"):
 		start_round.call_deferred()  # для замеров: следующий раунд сразу, без кнопки
 	result_panel.show()
@@ -1172,8 +1298,12 @@ func _show_message(text: String, duration: float, font_size: int = 84) -> void:
 	message_timer = duration
 
 
-func _add_floater(pos: Vector2, text: String, col: Color) -> void:
-	floaters.append({"pos": pos, "text": text, "life": 1.2, "color": col})
+## Всплывающая надпись. only — увидит только этот серфер (свои подсказки).
+func _add_floater(pos: Vector2, text: String, col: Color, only: Node2D = null) -> void:
+	if Net.is_server():
+		_events.append(["f", pos, text, col, _lane_of(only)])
+	elif only == null or only == player:
+		floaters.append({"pos": pos, "text": text, "life": 1.2, "color": col})
 
 
 func _update_fireworks(delta: float) -> void:
@@ -1257,7 +1387,7 @@ func _fit_to_screen(delta: float) -> void:
 		cam_scroll = clampf(cam_scroll, 0.0, max_scroll)
 	else:
 		var target := 0.0
-		if state == State.PLAYING and player.in_water():
+		if state == State.PLAYING and player and player.in_water():
 			target = vp.y * C.CAM_PLAYER_AT - player.position.y - base_y
 		target = clampf(target, 0.0, max_scroll)
 		cam_scroll = lerpf(cam_scroll, target, 1.0 - exp(-C.CAM_SMOOTH * delta))
@@ -1364,7 +1494,7 @@ func _draw_beach() -> void:
 			b.draw_string(font, Vector2(cx - 33, ly + 3), str(ceili(s.respawn_timer)), HORIZONTAL_ALIGNMENT_CENTER, 66, 42, Color.WHITE)
 		elif s.is_out():
 			b.draw_rect(r, Color(0, 0, 0, 0.45))  # выбыл — лежак затемнён
-		if s == player.nemesis:
+		if player and s == player.nemesis:
 			b.draw_rect(r.grow(4.0), Color(1, 0.15, 0.15, 0.9), false, 5.0)  # лежак «врага»
 		if s == leader and not s.visible:
 			SurferScript.draw_crown(b, Vector2(cx, ly - 40), 2.0)  # лидер погиб — корона над лежаком
@@ -1517,3 +1647,678 @@ func _draw_overlay() -> void:
 		var c: Color = f["color"]
 		c.a = clampf(f["life"], 0.0, 1.0)
 		overlay.draw_string(font, f["pos"] - Vector2(300, 0), f["text"], HORIZONTAL_ALIGNMENT_CENTER, 600, 42, c)
+
+
+# ================= Онлайн =================
+# Сервер считает раунд как в одиночной игре, только вместо игрока — живые люди с клиентов.
+# 30 раз в секунду он рассылает «снимок» раунда (где кто, счёт, акулы…) и накопленные события
+# (звуки, надписи, искры). Клиент только рисует снимок, а своего серфера двигает сам — сразу по нажатию —
+# и сообщает серверу свою высоту. Все X с сервера клиент сдвигает по кольцу, чтобы его серфер был в центре
+# (см. docs/NETWORK_RING_FIELD.md).
+
+const SNAP_RATE := 30.0        # снимков в секунду во время раунда
+const SURFER_FIELDS := 17      # чисел на серфера в снимке (см. _build_snapshot)
+const SMOOTH := 15.0           # как быстро чужие объекты догоняют снимок (больше — резче)
+
+
+## Живой игрок: в одиночной игре — это ты, на сервере — любой подключённый человек.
+func _is_human(s: Node2D) -> bool:
+	if s == null:
+		return false
+	if Net.is_server():
+		return s.net_driven
+	return s == player
+
+
+func _lane_of(s: Node2D) -> int:
+	return s.world_lane if s else -1
+
+
+## Звук события. who — чей (своё громче, чужое тише). except — этому игроку не слать (он уже услышал сам).
+func snd(sound: String, who: Node2D = null, db := 0.0, jitter := 0.05, except: Node2D = null) -> void:
+	if Net.is_server():
+		_events.append(["s", sound, db, jitter, _lane_of(who), -1, _lane_of(except)])
+		return
+	sfx.play(sound, db + (sfx.vol_for(who == player) if who else 0.0), jitter)
+
+
+## Звук, который слышит только сам серфер s (если это живой игрок).
+func snd_me(s: Node2D, sound: String, db := 0.0, jitter := 0.0) -> void:
+	if not _is_human(s):
+		return
+	if Net.is_server():
+		_events.append(["s", sound, db, jitter, -1, s.world_lane, -1])
+	else:
+		sfx.play(sound, db, jitter)
+
+
+## Крупная надпись по центру — только серферу s.
+func msg_to(s: Node2D, text: String, duration: float) -> void:
+	if not _is_human(s):
+		return
+	if Net.is_server():
+		_events.append(["m", text, duration, s.world_lane])
+	else:
+		_show_message(text, duration)
+
+
+## Эффект (искры, вспышка): kind — "dash", "lightning", "bomb", "rocket".
+func fx(kind: String, pos: Vector2, extra := 0.0, except: Node2D = null) -> void:
+	if Net.is_server():
+		_events.append(["x", kind, pos, extra, _lane_of(except)])
+	else:
+		_spawn_fx(kind, pos, extra)
+
+
+func _spawn_fx(kind: String, pos: Vector2, extra: float) -> void:
+	match kind:
+		"dash":
+			for k in 12:
+				var vel := Vector2(randf_range(-1.0, 1.0) * 260.0, randf_range(-80.0, 80.0) + extra * 0.15)
+				sparks.append({"pos": pos, "vel": vel, "life": 0.35, "color": Color(0.85, 0.97, 1.0)})
+		"lightning":
+			flashes.append({"target": pos, "life": 0.3})
+			for k in 20:
+				var vel := Vector2.from_angle(TAU * k / 20.0) * randf_range(150.0, 350.0)
+				sparks.append({"pos": pos, "vel": vel, "life": 0.5, "color": C.LIGHTNING_COLOR})
+		"bomb":
+			for k in 28:
+				var vel := Vector2.from_angle(TAU * k / 28.0) * randf_range(120.0, 300.0)
+				sparks.append({"pos": pos, "vel": vel, "life": 0.6, "color": Color(1.0, randf_range(0.3, 0.7), 0.1)})
+		"rocket":
+			for k in 16:
+				var vel := Vector2.from_angle(TAU * k / 16.0) * randf_range(120.0, 260.0)
+				sparks.append({"pos": pos, "vel": vel, "life": 0.5, "color": Color(1.0, randf_range(0.4, 0.8), 0.2)})
+
+
+## Действие игрока. В одиночной игре выполняется сразу; в онлайне движение — сразу у себя
+## (чтобы не ждать сервер), а всё остальное решает сервер.
+func _act(action: String, arg: Variant = null) -> void:
+	if Net.is_client():
+		match action:
+			"press": player.press()
+			"press_back": player.press_back()
+			"release": player.release()
+			"dash": player.dash(arg)
+		var net_arg: Variant = arg
+		if action == "pickup":
+			net_arg = arg.net_id
+		elif action == "bomb":
+			net_arg = Vector2(_world_x(arg.x), arg.y)
+		_net_act.rpc_id(1, action, net_arg)
+		return
+	_do_act(player, action, arg)
+
+
+## Выполнить действие серфера s (одиночная игра или сервер).
+func _do_act(s: Node2D, action: String, arg: Variant) -> void:
+	match action:
+		"press": s.press()
+		"press_back": s.press_back()
+		"release": s.release()
+		"dash": s.dash(arg)
+		"rocket": _fire_rocket(s, arg)
+		"buy": _buy_rocket(s)
+		"bomb":
+			var p: Vector2 = arg
+			var can: bool = (s.on_lounger() or (not s.is_alive() and not s.is_out())) and s.bomb_cd <= 0.0 \
+					and s.score >= bomb_cost(s) and p.y > wall_y and p.y < C.SHORE_Y
+			if can:
+				_throw_bomb(s, p)
+		"pickup":
+			if not s.is_alive():
+				return
+			for pk in pickups:
+				if (arg is int and pk.net_id == arg) or (arg is Object and pk == arg):
+					_collect(pk, s)
+					return
+
+
+func _on_restart() -> void:
+	if Net.is_client():
+		_net_start.rpc_id(1)
+	else:
+		start_round()
+
+
+# ---------------- Меню ----------------
+
+func _on_play_offline() -> void:
+	menu.hide()
+	start_round()
+
+
+func _on_play_online(nick: String, address: String) -> void:
+	Net.nick = nick
+	Net.connect_to(address)
+
+
+func _on_net_connected() -> void:
+	_net_hello.rpc_id(1, Net.nick)
+	menu.show_lobby([Net.nick], false)
+
+
+func _on_leave() -> void:
+	Net.leave()
+	_back_to_menu("")
+
+
+func _back_to_menu(status: String) -> void:
+	_clear_round()
+	my_world_lane = -1
+	state = State.LOBBY
+	aiming = false
+	result_panel.hide()
+	countdown_label.hide()
+	menu.show_connect(status)
+
+
+# ---------------- Сервер ----------------
+
+func _server_process(delta: float) -> void:
+	match state:
+		State.COUNTDOWN:
+			countdown -= delta
+			if countdown <= 0.0:
+				state = State.PLAYING
+		State.PLAYING:
+			_update_round(delta)
+	_send_timer -= delta
+	if _send_timer <= 0.0 and not surfers.is_empty():
+		_send_timer = 1.0 / SNAP_RATE if state != State.RESULTS else 0.25
+		var snap := _build_snapshot()
+		for pid in round_peers:
+			if pid != 0:
+				_net_snap.rpc_id(pid, snap)
+		_events.clear()
+	# всем, кто не в раунде, — список игроков (комната ожидания)
+	_lobby_timer -= delta
+	if _lobby_timer <= 0.0:
+		_lobby_timer = 1.0
+		var running := state == State.COUNTDOWN or state == State.PLAYING
+		for pid in humans:
+			if not round_peers.has(pid) or state == State.LOBBY:
+				_net_lobby.rpc_id(pid, humans.values(), running)
+
+
+## Живые игроки — на случайные дорожки (не больше пяти), остальные места — боты.
+func _assign_lanes() -> void:
+	round_peers = [0, 0, 0, 0, 0]
+	var lanes := range(C.LANES)
+	lanes.shuffle()
+	var ids := humans.keys()
+	ids.shuffle()
+	for i in mini(ids.size(), C.LANES):
+		round_peers[lanes[i]] = ids[i]
+
+
+func _surfer_of_peer(pid: int) -> Node2D:
+	for s in surfers:
+		if s.peer_id == pid:
+			return s
+	return null
+
+
+## Игрок отключился: его серфер до конца раунда становится ботом.
+func _on_peer_left(pid: int) -> void:
+	print("Отключился: %s" % humans.get(pid, pid))
+	humans.erase(pid)
+	Net.peer_pings.erase(pid)
+	var s := _surfer_of_peer(pid)
+	if s:
+		s.peer_id = 0
+		s.net_driven = false
+		s.is_bot = true
+		s.holding = false
+		s.back_holding = false
+		s.display_name += " (бот)"
+		s.set_persona(C.BOT_PERSONAS.pick_random())
+	var i := round_peers.find(pid)
+	if i >= 0:
+		round_peers[i] = 0
+	if humans.is_empty() and state != State.LOBBY:
+		print("Все игроки ушли — раунд остановлен")
+		_clear_round()
+		state = State.LOBBY
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _net_hello(nick: String) -> void:
+	if not Net.is_server():
+		return
+	var pid := multiplayer.get_remote_sender_id()
+	var nm := nick.strip_edges().left(12)
+	if nm.is_empty():
+		nm = "Игрок"
+	while humans.values().has(nm):
+		nm += "+"
+	humans[pid] = nm
+	print("Подключился: %s (игроков: %d)" % [nm, humans.size()])
+	_lobby_timer = 0.0
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _net_start() -> void:
+	if Net.is_server() and (state == State.LOBBY or state == State.RESULTS) and not humans.is_empty():
+		start_round()
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _net_act(action: String, arg: Variant) -> void:
+	if not Net.is_server() or state != State.PLAYING:
+		return
+	var s := _surfer_of_peer(multiplayer.get_remote_sender_id())
+	if s == null:
+		return
+	if action == "dash":
+		# клиент уже рванул у себя; сервер мог ещё не увидеть, что серфер в воде, — не отказываем из-за этого
+		if s.is_alive() and s.dash_cd <= 0.3:
+			s.dash_cd = 0.0
+			var st: int = s.state
+			s.state = SurferScript.S.WATER
+			s.dash(arg)
+			s.state = st
+		return
+	_do_act(s, action, arg)
+
+
+@rpc("any_peer", "call_remote", "unreliable_ordered")
+func _net_y(y: float) -> void:
+	if not Net.is_server():
+		return
+	var s := _surfer_of_peer(multiplayer.get_remote_sender_id())
+	if s:
+		s.net_y = y
+
+
+static func _pack(arr: PackedFloat32Array, vals: Array) -> void:
+	for v in vals:
+		arr.append(float(v))
+
+
+func _build_snapshot() -> Array:
+	var g := PackedFloat32Array()
+	_pack(g, [state, countdown, round_time, wall_y, points_rate, gold_timer, gold_off, _lane_of(leader), difficulty])
+	var sf := PackedFloat32Array()
+	for s in surfers:
+		_pack(sf, [s.state, s.position.y, s.score, s.lives, s.respawn_timer, s.invuln, s.dash_t, s.dash_v, s.dash_cd,
+			s.holding, s.rockets, s.streak_t, s.wall_touch_time, s.touching_wall, s.bomb_cd,
+			_lane_of(s.nemesis), s.is_bot])
+	var sh := PackedFloat32Array()
+	for k in sharks:
+		_pack(sh, [k.net_id, k.position.x, k.position.y, k.vis, k.face, k.tilt, k.fade, k.age])
+	var big := PackedFloat32Array()
+	if big_shark:
+		_pack(big, [big_shark.position.x, big_shark.position.y, big_shark.vis, big_shark.vis_timer, big_shark.dir,
+			big_shark.age, big_shark.fade, big_shark.leaving])
+	var tor := PackedFloat32Array()
+	for t in tornadoes:
+		_pack(tor, [t["x"], t["dir"], t["warn"]])
+	var stk := PackedFloat32Array()
+	for st in strikes:
+		_pack(stk, [st["target"].x, st["target"].y, st["t"]])
+	var bmb := PackedFloat32Array()
+	for b in bombs:
+		_pack(bmb, [b["target"].x, b["target"].y, b["t"], _lane_of(b["thrower"])])
+	var rkt := PackedFloat32Array()
+	for r in rocket_shots:
+		_pack(rkt, [r["pos"].x, r["pos"].y, r["dir"]])
+	var pk := PackedFloat32Array()
+	for p in pickups:
+		_pack(pk, [p.net_id, 1 if p.kind == "trophy" else 0, p.position.x, p.position.y, p.age, p.life])
+	var dm := PackedFloat32Array()
+	for d in death_marks:
+		_pack(dm, [d["lane"], d["x"], d["off"]])
+	return [g, sf, sh, big, tor, stk, bmb, rkt, pk, dm, _events.duplicate()]
+
+
+# ---------------- Клиент ----------------
+
+## Мировая дорожка → видимая (я — в центре).
+func _local_lane(world_lane: int) -> int:
+	return posmod(world_lane + lane_shift, C.LANES)
+
+
+## Мировой X → видимый.
+func _lx(world_x: float) -> float:
+	return C.wrap_x(world_x + lane_shift * C.LANE_W)
+
+
+## Видимый X → мировой.
+func _world_x(local_x: float) -> float:
+	return C.wrap_x(local_x - lane_shift * C.LANE_W)
+
+
+func _surfer_by_world(w: int) -> Node2D:
+	return surfers[w] if w >= 0 and w < surfers.size() else null
+
+
+## Сервер начал раунд: names и peers — по мировым дорожкам.
+@rpc("authority", "call_remote", "reliable")
+func _net_setup(names: Array, peers: Array) -> void:
+	my_world_lane = peers.find(Net.my_id())
+	if my_world_lane < 0:
+		return  # я не в этом раунде — жду в комнате
+	menu.hide()
+	lane_shift = C.PLAYER_LANE - my_world_lane
+	_clear_round()
+	for w in C.LANES:
+		var s := SurferScript.new()
+		s.setup(self, _local_lane(w), peers[w] == 0)
+		s.world_lane = w
+		s.color = C.SURFER_COLORS[w]
+		s.display_name = names[w]
+		add_child(s)
+		surfers.append(s)
+		if peers[w] == Net.my_id():
+			player = s
+	round_time = 0.0
+	wall_y = C.WALL_START_Y
+	wall_target = wall_y
+	gold_timer = 0.0
+	cam_scroll = 0.0
+	aiming = false
+	touch_down = false
+	winner_lane = -1
+	_update_zones()
+	var old := state
+	state = State.COUNTDOWN
+	countdown = 3.0
+	_client_state_changed(old, state)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _net_lobby(nicks: Array, running: bool) -> void:
+	if my_world_lane >= 0 and state != State.LOBBY:
+		return  # я в раунде или смотрю итоги
+	menu.show_lobby(nicks, running)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _net_snap(data: Array) -> void:
+	if my_world_lane < 0 or surfers.is_empty():
+		return
+	var g: PackedFloat32Array = data[0]
+	var new_state := int(g[0])
+	countdown = g[1]
+	round_time = g[2]
+	wall_target = g[3]
+	points_rate = g[4]
+	gold_timer = g[5]
+	gold_off = g[6]
+	leader = _surfer_by_world(int(g[7]))
+	difficulty = g[8]
+	_apply_surfers(data[1])
+	_apply_sharks(data[2])
+	_apply_big_shark(data[3])
+	var arr: PackedFloat32Array = data[4]
+	tornadoes.clear()
+	for i in range(0, arr.size(), 3):
+		tornadoes.append({"x": _lx(arr[i]), "dir": arr[i + 1], "warn": arr[i + 2], "path": 0.0})
+	arr = data[5]
+	strikes.clear()
+	for i in range(0, arr.size(), 3):
+		strikes.append({"target": Vector2(_lx(arr[i]), arr[i + 1]), "t": arr[i + 2]})
+	arr = data[6]
+	bombs.clear()
+	for i in range(0, arr.size(), 4):
+		bombs.append({"target": Vector2(_lx(arr[i]), arr[i + 1]), "t": arr[i + 2], "reward": 0.0,
+			"thrower": _surfer_by_world(int(arr[i + 3]))})
+	arr = data[7]
+	rocket_shots.clear()
+	for i in range(0, arr.size(), 3):
+		rocket_shots.append({"pos": Vector2(_lx(arr[i]), arr[i + 1]), "dir": arr[i + 2], "owner": null, "path": 0.0})
+	_apply_pickups(data[8])
+	arr = data[9]
+	death_marks.clear()
+	for i in range(0, arr.size(), 3):
+		death_marks.append({"lane": _local_lane(int(arr[i])), "x": _lx(arr[i + 1]), "off": arr[i + 2]})
+	_apply_events(data[10])
+	if new_state != state:
+		var old := state
+		state = new_state
+		_client_state_changed(old, new_state)
+
+
+func _apply_surfers(sf: PackedFloat32Array) -> void:
+	for w in surfers.size():
+		var s: Node2D = surfers[w]
+		var i := w * SURFER_FIELDS
+		if i + SURFER_FIELDS > sf.size():
+			return
+		var st := int(sf[i])
+		var dead: int = SurferScript.S.DEAD
+		if s == player:
+			# свой серфер: движение — своё; сервер решает только гибель и возвращение на лежак
+			if st == dead and s.state != dead:
+				s.state = dead
+				s.holding = false
+				s.back_holding = false
+				s._reset_swim()
+				s.hide()
+				touch_down = false
+			elif st != dead and s.state == dead:
+				s.state = st
+				s.position.y = sf[i + 1]
+				s.returning = false
+				s.show()
+		else:
+			var was: int = s.state
+			s.state = st
+			s.target_y = sf[i + 1]
+			if (was == dead and st != dead) or absf(s.position.y - s.target_y) > 400.0:
+				s.position.y = s.target_y
+			s.visible = st != dead
+			s.dash_t = sf[i + 6]
+			s.dash_v = sf[i + 7]
+			s.dash_cd = sf[i + 8]
+			s.holding = sf[i + 9] > 0.5
+			s.is_bot = sf[i + 16] > 0.5
+		s.score = sf[i + 2]
+		s.lives = int(sf[i + 3])
+		s.respawn_timer = sf[i + 4]
+		s.invuln = sf[i + 5]
+		s.rockets = int(sf[i + 10])
+		s.streak_t = sf[i + 11]
+		s.wall_touch_time = sf[i + 12]
+		s.touching_wall = sf[i + 13] > 0.5
+		s.bomb_cd = sf[i + 14]
+		s.nemesis = _surfer_by_world(int(sf[i + 15]))
+		if s.touching_wall:
+			s.modulate = Color(1, 0.25, 0.25) if int(s.wall_touch_time * 10.0) % 2 == 0 else Color.WHITE
+		else:
+			s.modulate = Color.WHITE
+		s.queue_redraw()
+
+
+func _apply_sharks(arr: PackedFloat32Array) -> void:
+	var seen := {}
+	for i in range(0, arr.size(), 8):
+		var id := int(arr[i])
+		seen[id] = true
+		var sh: Node2D = _shark_nodes.get(id)
+		var pos := Vector2(_lx(arr[i + 1]), arr[i + 2])
+		if sh == null:
+			sh = SharkScript.new()
+			sh.game = self
+			sh.net_id = id
+			sh.z_index = 1
+			sh.scale = Vector2(C.ART_SCALE, C.ART_SCALE)
+			sh.position = pos
+			add_child(sh)
+			_shark_nodes[id] = sh
+			sharks.append(sh)
+		sh.net_target = pos
+		sh.vis = int(arr[i + 3])
+		sh.face = arr[i + 4]
+		sh.tilt = arr[i + 5]
+		sh.fade = arr[i + 6]
+		sh.age = arr[i + 7]
+		sh.queue_redraw()
+	for id in _shark_nodes.keys():
+		if not seen.has(id):
+			var sh: Node2D = _shark_nodes[id]
+			_shark_nodes.erase(id)
+			sharks.erase(sh)
+			sh.queue_free()
+
+
+func _apply_big_shark(arr: PackedFloat32Array) -> void:
+	if arr.is_empty():
+		if big_shark:
+			big_shark.queue_free()
+			big_shark = null
+		return
+	var pos := Vector2(_lx(arr[0]), arr[1])
+	if big_shark == null:
+		big_shark = BigSharkScript.new()
+		big_shark.game = self
+		big_shark.scale = Vector2.ONE * C.ART_SCALE * C.BIG_SHARK_SCALE
+		big_shark.position = pos
+		add_child(big_shark)
+	big_shark.net_target = pos
+	big_shark.vis = int(arr[2])
+	big_shark.vis_timer = arr[3]
+	big_shark.dir = arr[4]
+	big_shark.age = arr[5]
+	big_shark.fade = arr[6]
+	big_shark.leaving = arr[7] > 0.5
+	big_shark.z_index = 4 if big_shark.is_jumping() else 1
+	big_shark.queue_redraw()
+
+
+func _apply_pickups(arr: PackedFloat32Array) -> void:
+	var seen := {}
+	for i in range(0, arr.size(), 6):
+		var id := int(arr[i])
+		seen[id] = true
+		var pk: Node2D = _pickup_nodes.get(id)
+		if pk == null:
+			pk = ChestScript.new()
+			pk.kind = "trophy" if arr[i + 1] > 0.5 else "chest"
+			pk.net_id = id
+			pk.position = Vector2(_lx(arr[i + 2]), arr[i + 3])
+			add_child(pk)
+			_pickup_nodes[id] = pk
+			pickups.append(pk)
+		pk.age = arr[i + 4]
+		pk.life = arr[i + 5]
+	for id in _pickup_nodes.keys():
+		if not seen.has(id):
+			var pk: Node2D = _pickup_nodes[id]
+			_pickup_nodes.erase(id)
+			pickups.erase(pk)
+			pk.queue_free()
+
+
+## События с сервера: звуки, надписи, искры. X сдвигаем по кольцу, надписи у лежаков — вместе с пляжем.
+func _apply_events(events: Array) -> void:
+	for e in events:
+		match e[0]:
+			"f":
+				if e[4] >= 0 and e[4] != my_world_lane:
+					continue
+				var pos: Vector2 = e[1]
+				pos.x = _lx(pos.x)
+				if pos.y > C.SHORE_Y:
+					pos.y += beach_dy()
+				floaters.append({"pos": pos, "text": e[2], "life": 1.2, "color": e[3]})
+			"s":
+				if (e[5] >= 0 and e[5] != my_world_lane) or e[6] == my_world_lane:
+					continue
+				var db: float = e[2]
+				if e[4] >= 0:
+					db += sfx.vol_for(e[4] == my_world_lane)
+				sfx.play(e[1], db, e[3])
+			"m":
+				if e[3] == my_world_lane:
+					_show_message(e[1], e[2])
+			"x":
+				if e[4] == my_world_lane:
+					continue
+				var pos: Vector2 = e[2]
+				pos.x = _lx(pos.x)
+				_spawn_fx(e[1], pos, e[3])
+
+
+func _client_state_changed(old_state: int, new_state: int) -> void:
+	match new_state:
+		State.COUNTDOWN:
+			result_panel.hide()
+			last_tick = -1
+			countdown_label.add_theme_font_size_override("font_size", 165)
+			countdown_label.show()
+		State.PLAYING:
+			last_tick = -1
+			if old_state == State.COUNTDOWN:
+				_show_message("GO!", 0.8, 165)
+				sfx.play("go", 0.0, 0.0)
+		State.RESULTS:
+			aiming = false
+			for s in surfers:
+				s.finish()
+			var ranking := surfers.duplicate()
+			ranking.sort_custom(func(a, b): return a.score > b.score)
+			_show_results(ranking)
+
+
+func _client_process(delta: float) -> void:
+	if surfers.is_empty():
+		return
+	match state:
+		State.COUNTDOWN:
+			countdown -= delta
+			if countdown > 0.0:
+				countdown_label.text = str(ceili(countdown))
+				if ceili(countdown) != last_tick:
+					last_tick = ceili(countdown)
+					sfx.play("tick", 0.0, 0.0)
+		State.PLAYING:
+			round_time += delta
+			gold_timer = maxf(gold_timer - delta, 0.0)
+			var left := ceili(C.ROUND_TIME - round_time)
+			if left <= 10 and left > 0 and left != last_tick:
+				last_tick = left
+				sfx.play("tick_final", -4.0, 0.0)
+		State.RESULTS:
+			_update_fireworks(delta)
+	# между снимками всё плавно догоняет последний снимок или летит дальше само
+	var k := 1.0 - exp(-SMOOTH * delta)
+	wall_y = lerpf(wall_y, wall_target, 1.0 - exp(-10.0 * delta))
+	_update_zones()
+	if state == State.PLAYING and player:
+		player.predict(delta)
+	for s in surfers:
+		if s != player and s.visible and not is_nan(s.target_y):
+			s.position.y = lerpf(s.position.y, s.target_y, k)
+	for sh in sharks:
+		if sh.net_target.x != INF:
+			sh.position = Vector2(C.wrap_x(sh.position.x + C.wrap_dx(sh.net_target.x, sh.position.x) * k),
+				lerpf(sh.position.y, sh.net_target.y, k))
+	if big_shark:
+		big_shark.position = Vector2(C.wrap_x(big_shark.position.x + C.wrap_dx(big_shark.net_target.x, big_shark.position.x) * k),
+			lerpf(big_shark.position.y, big_shark.net_target.y, k))
+	var tspeed := tornado_speed()
+	for t in tornadoes:
+		if t["warn"] > 0.0:
+			t["warn"] -= delta
+		else:
+			t["x"] = C.wrap_x(t["x"] + t["dir"] * tspeed * delta)
+	for r in rocket_shots:
+		r["pos"] = Vector2(C.wrap_x(r["pos"].x + r["dir"] * C.ROCKET_SPEED * delta), r["pos"].y)
+	for b in bombs:
+		b["t"] = minf(b["t"] + delta, C.BOMB_FALL_TIME)
+	for st in strikes:
+		st["t"] = minf(st["t"] + delta, C.LIGHTNING_WARN)
+	for f in flashes.duplicate():
+		f["life"] -= delta
+		if f["life"] <= 0.0:
+			flashes.erase(f)
+	for pk in pickups:
+		pk.tick(delta)
+	# своя высота — серверу
+	_y_send_timer -= delta
+	if _y_send_timer <= 0.0 and player and player.is_alive():
+		_y_send_timer = 1.0 / SNAP_RATE
+		_net_y.rpc_id(1, player.position.y)
+	_update_view(delta)

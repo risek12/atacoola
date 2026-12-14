@@ -18,6 +18,8 @@ var age := 0.0
 var travelled := 0.0
 var fade := 0.0  # 0…1: проявление тени при появлении и исчезновение при уходе
 var leaving := false
+var net_id := 0                  # номер для сети (у клиента — чтобы узнавать акулу в снимках)
+var net_target := Vector2.INF    # у клиента: позиция из последнего снимка
 
 
 func setup(g: Node2D, z: int, from_left: bool) -> void:

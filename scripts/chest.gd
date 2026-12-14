@@ -8,6 +8,7 @@ var kind := "chest"  # "chest" или "trophy"
 var age := 0.0
 var life := C.CHEST_LIFE
 var bot_time := 3.0  # через сколько секунд предмет может перехватить бот
+var net_id := 0      # номер для сети: клиент сообщает серверу, какой предмет тапнул
 
 
 func _ready() -> void:

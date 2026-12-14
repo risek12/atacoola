@@ -29,6 +29,13 @@ var dash_cd := 0.0        # перезарядка рывка
 var dash_t := 0.0         # > 0 — идёт рывок, серфер бессмертен
 var last_vy := 0.0        # текущая вертикальная скорость в воде (для упреждения ботов)
 
+# Онлайн
+var world_lane := 0       # дорожка в мире сервера (у клиента lane — видимая дорожка после сдвига по кольцу)
+var peer_id := 0          # на сервере: чей это серфер (0 — бот)
+var net_driven := false   # на сервере: высоту присылает игрок, движение считает его клиент
+var net_y := NAN          # на сервере: последняя присланная высота
+var target_y := NAN       # на клиенте: куда плавно подтягивать чужого серфера
+
 # Поведение бота
 var bot_going_out := false
 var bot_rest := 0.0
@@ -50,7 +57,11 @@ var nemesis: Node2D = null   # кто убил этого серфера ору�
 # Статистика раунда: откуда пришли и куда ушли очки (печатается в конце раунда, для настройки экономики)
 var stats := {"zone": 0.0, "chest": 0, "bomb_won": 0, "bomb_spent": 0, "bombs": 0, "rocket_spent": 0,
 	"rockets": 0, "kills_bomb": 0, "kills_rocket": 0, "sharks_shot": 0, "deaths": 0, "causes": {},
-	"max_streak": 1.0, "water_time": 0.0, "trophies": 0, "chests": 0}
+	"max_streak": 1.0, "water_time": 0.0, "trophies": 0, "chests": 0,
+	# для подробного разбора баланса (см. round_stats.gd)
+	"bomb_hits": 0, "rocket_hits": 0, "dashes": 0, "dash_saves": 0, "trophy_saves": 0,
+	"dead_time": 0.0, "death_penalty": 0.0, "timeline": [], "zone_time": {}, "zone_deaths": {}, "victims": {}}
+var last_save_t := -10.0  # когда в последний раз бессмертие спасло от угрозы (для статистики)
 
 var _font: Font
 
@@ -58,6 +69,7 @@ var _font: Font
 func setup(g: Node2D, l: int, bot: bool) -> void:
 	game = g
 	lane = l
+	world_lane = l
 	is_bot = bot
 	color = C.SURFER_COLORS[l]
 	display_name = C.BOT_NAMES[l] if bot else "ТЫ"
@@ -152,6 +164,7 @@ func die() -> float:
 	state = S.DEAD
 	holding = false
 	back_holding = false
+	net_y = NAN
 	_reset_swim()
 	modulate = Color.WHITE
 	lives -= 1
@@ -163,9 +176,9 @@ func die() -> float:
 
 ## Новая жизнь: серфер снова на своём лежаке, счётчик касаний вала обнулён.
 func _respawn() -> void:
-	if not is_bot:
-		game.sfx.play("respawn", 0.0, 0.0)
+	game.snd_me(self, "respawn")
 	state = S.LOUNGER
+	net_y = NAN
 	position = Vector2(C.lane_x(lane), C.LOUNGER_Y)
 	returning = false
 	holding = false
@@ -199,13 +212,87 @@ func tick(delta: float) -> void:
 		return
 	var was_charging := dash_cd > 0.0
 	dash_cd = maxf(dash_cd - delta, 0.0)
-	if was_charging and dash_cd <= 0.0 and not is_bot and state == S.WATER:
+	if was_charging and dash_cd <= 0.0 and not is_bot and state == S.WATER and not net_driven:
 		game.sfx.play("dash_ready", -4.0, 0.0)  # шкала рывка заполнилась
 	dash_t = maxf(dash_t - delta, 0.0)
 	invuln = maxf(invuln - delta, 0.0)
 	if is_bot:
 		_bot_think(delta)
 
+	if net_driven:
+		_follow_net(delta)
+	else:
+		_move(delta)
+
+	# Касание вала: мигаем красным, а за WALL_TOUCH_LIMIT секунд в сумме — проигрыш
+	var was_touching := touching_wall
+	touching_wall = state == S.WATER and position.y <= game.wall_y + C.WALL_GAP + 1.5 and not is_invulnerable()
+	if touching_wall and not was_touching:
+		game.snd_me(self, "wall_alarm")
+	if touching_wall:
+		wall_touch_time += delta
+		modulate = Color(1, 0.25, 0.25) if int(wall_touch_time * 10.0) % 2 == 0 else Color.WHITE
+		if wall_touch_time >= C.WALL_TOUCH_LIMIT:
+			modulate = Color.WHITE
+			game.wash_away(self)
+			return
+	else:
+		modulate = Color.WHITE
+
+	if state == S.WATER:
+		var mult: int = game.points_mult_at(position.y)  # зона x1…x128, в золотой зоне — x256
+		var old_streak := streak_mult()
+		streak_t += delta
+		if streak_mult() > old_streak:
+			game.on_streak_up(self)
+		var income: float = mult * game.points_rate * streak_mult() * delta
+		score += income
+		stats["zone"] += income
+		stats["water_time"] += delta
+		stats["max_streak"] = maxf(stats["max_streak"], streak_mult())
+	queue_redraw()
+
+
+## Клиент: свой серфер движется сразу по нажатию, не дожидаясь сервера (сервер потом следует за ним).
+func predict(delta: float) -> void:
+	if state == S.DEAD:
+		return
+	var was_charging := dash_cd > 0.0
+	dash_cd = maxf(dash_cd - delta, 0.0)
+	if was_charging and dash_cd <= 0.0 and state == S.WATER:
+		game.sfx.play("dash_ready", -4.0, 0.0)
+	dash_t = maxf(dash_t - delta, 0.0)
+	_move(delta)
+	queue_redraw()
+
+
+## Сервер: высоту живого игрока присылает его клиент. Берём её (не дальше вала) и по ней
+## переключаем «пляж / вода / лежак» так же, как это делает движение.
+func _follow_net(delta: float) -> void:
+	if state == S.LOUNGER or is_nan(net_y):
+		return
+	var old_y := position.y
+	var max_step := 3000.0 * delta  # защита от «телепорта» при рывке связи
+	position.y = clampf(net_y, old_y - max_step, old_y + max_step)
+	if state == S.WATER or position.y < C.SHORE_Y:
+		position.y = maxf(position.y, game.wall_y + C.WALL_GAP)
+	if delta > 0.0:
+		last_vy = (position.y - old_y) / delta
+	match state:
+		S.BEACH:
+			if position.y <= C.SHORE_Y:
+				state = S.WATER
+				returning = true
+			elif position.y >= C.LOUNGER_Y and returning:
+				_arrive_lounger()
+		S.WATER:
+			if position.y > C.SHORE_Y:
+				state = S.BEACH
+				_reset_swim()
+
+
+## Движение по нажатиям: бег по пляжу, гребля, снос, рывок.
+func _move(delta: float) -> void:
 	match state:
 		S.BEACH:
 			# держишь палец — бежишь к воде; отпустил после заплыва — откатываешься к лежаку
@@ -243,39 +330,12 @@ func tick(delta: float) -> void:
 				state = S.BEACH
 				_reset_swim()
 
-	# Касание вала: мигаем красным, а за WALL_TOUCH_LIMIT секунд в сумме — проигрыш
-	var was_touching := touching_wall
-	touching_wall = state == S.WATER and position.y <= game.wall_y + C.WALL_GAP + 1.5 and not is_invulnerable()
-	if touching_wall and not was_touching and not is_bot:
-		game.sfx.play("wall_alarm", 0.0, 0.0)
-	if touching_wall:
-		wall_touch_time += delta
-		modulate = Color(1, 0.25, 0.25) if int(wall_touch_time * 10.0) % 2 == 0 else Color.WHITE
-		if wall_touch_time >= C.WALL_TOUCH_LIMIT:
-			modulate = Color.WHITE
-			game.wash_away(self)
-			return
-	else:
-		modulate = Color.WHITE
-
-	if state == S.WATER:
-		var mult: int = game.points_mult_at(position.y)  # зона x1…x128, в золотой зоне — x256
-		var old_streak := streak_mult()
-		streak_t += delta
-		if streak_mult() > old_streak:
-			game.on_streak_up(self)
-		var income: float = mult * game.points_rate * streak_mult() * delta
-		score += income
-		stats["zone"] += income
-		stats["water_time"] += delta
-		stats["max_streak"] = maxf(stats["max_streak"], streak_mult())
-	queue_redraw()
-
 
 func _arrive_lounger() -> void:
 	position.y = C.LOUNGER_Y
 	state = S.LOUNGER
 	returning = false
+	net_y = NAN
 	bot_going_out = false
 	bot_rest = randf_range(0.3, 1.0)
 
@@ -415,7 +475,7 @@ func _draw() -> void:
 			draw_line(Vector2(12, 30), Vector2(22, 48), Color.WHITE, 3.0)
 	draw_circle(Vector2(0, 2), 14, color)
 	draw_circle(Vector2(0, -14), 9, Color(0.95, 0.78, 0.6))
-	if not is_bot:
+	if self == game.player:
 		draw_arc(Vector2.ZERO, 30, 0, TAU, 32, Color.WHITE, 3.0)
 	if invuln > 0.0 and (invuln > 1.0 or int(invuln * 8.0) % 2 == 0):
 		# бессмертие от кубка: золотое сияние (мигает в последнюю секунду)
@@ -423,13 +483,13 @@ func _draw() -> void:
 		draw_arc(Vector2.ZERO, 36, 0, TAU, 32, Color(1, 0.85, 0.2, 0.9), 3.0)
 	if game.leader == self:
 		draw_crown(self, Vector2(0, -80), 1.0)
-	if is_bot and game.player and game.player.nemesis == self:
+	if self != game.player and game.player and game.player.nemesis == self:
 		_draw_nemesis_mark()  # этот серфер последним убил игрока
 	if dash_t > 0.0:
 		# рывок: голубой щит — сейчас ничто не страшно
 		draw_circle(Vector2.ZERO, 34, Color(0.5, 0.9, 1.0, 0.25))
 		draw_arc(Vector2.ZERO, 36, 0, TAU, 32, Color(0.6, 0.95, 1.0, 0.95), 3.0)
-	if not is_bot and state == S.WATER:
+	if self == game.player and state == S.WATER:
 		_draw_dash_meter()
 	if state == S.WATER and streak_mult() > 1.0:
 		_draw_streak()
