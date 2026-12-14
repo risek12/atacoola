@@ -64,7 +64,7 @@ func start_server(port: int) -> void:
 	multiplayer.multiplayer_peer = peer
 	mode = Mode.SERVER
 	Engine.max_fps = 60  # без окна игра иначе крутилась бы на 100% процессора
-	print("=== СЕРВЕР ATACOOLA запущен: порт %d. Туннель: cloudflared tunnel --url http://localhost:%d ===" % [port, port])
+	print("=== СЕРВЕР ATACOOLA запущен: порт %d ===" % port)
 
 
 # ---------------- Клиент ----------------

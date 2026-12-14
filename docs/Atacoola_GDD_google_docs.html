@@ -1278,7 +1278,12 @@
 
   <article id="d-where">
     <h2>Где и кто пишет</h2>
-    <p>После каждого раунда игра дописывает итоги в папку <code>Z:\Godot\Atacoola_stats</code>. Если диска Z нет (другой компьютер), то в папку данных игры <code>user://stats</code>. Путь задаётся в <code>cfg.gd</code> константой <code>STATS_DIR</code>, сбор данных — в <code>scripts/round_stats.gd</code>.</p>
+    <p>После каждого раунда игра дописывает итоги в папку итогов. Папку игра выбирает сама из списка <code>STATS_DIRS</code> в <code>cfg.gd</code>, сбор данных находится в <code>scripts/round_stats.gd</code>:</p>
+    <ul>
+      <li>на ПК разработчика — <code>Z:\Godot\Atacoola_stats</code>;</li>
+      <li>на VPS — <code>/var/lib/atacoola/stats</code>. Оттуда программа синхронизации раз в минуту копирует файлы на ПК в <code>Z:\Godot\Atacoola_stats\VPS</code>;</li>
+      <li>на любом другом компьютере — в папку данных игры <code>user://stats</code>.</li>
+    </ul>
     <div class="table"><table border="1" cellpadding="6" style="border-collapse:collapse;width:100%">
       <thead><tr><th style="background:#E6EEF2;text-align:left">Файл</th><th style="background:#E6EEF2;text-align:left">Одна строка — это</th><th style="background:#E6EEF2;text-align:left">Для чего</th></tr></thead>
       <tbody>
@@ -1379,6 +1384,77 @@
       <li>В одиночной игре строка «ТЫ» — это игрок за компьютером; если он не играл, у него нули.</li>
       <li>Если игрок вышел посреди раунда, дальше его серфера ведёт бот, и в итогах он записан как бот.</li>
       <li>Нужна версия игры, где есть <code>round_stats.gd</code>: раунды из старых версий в новых колонках пустые (их таблица переименована в <code>rounds_old_….csv</code>).</li>
+    </ul>
+  </article>
+</section>
+
+<!-- ======================= РАЗРАБОТКА ======================= -->
+<section class="panel" id="dev" role="tabpanel" aria-labelledby="tab-dev"><h1>Разработка</h1>
+
+  
+
+  <article id="v-branches">
+    <h2>Ветки</h2>
+    <p>Репозиторий: <code>github.com/risek12/atacoola</code> (открытый — его видят все). Ветки делятся по готовности, а не по виду сборки: одиночная игра с ботами и онлайн живут в одном коде.</p>
+    <div class="table"><table border="1" cellpadding="6" style="border-collapse:collapse;width:100%">
+      <thead><tr><th style="background:#E6EEF2;text-align:left">Ветка</th><th style="background:#E6EEF2;text-align:left">Что в ней</th><th style="background:#E6EEF2;text-align:left">Когда меняется</th></tr></thead>
+      <tbody>
+        <tr><td class="k">main</td><td>Ровно то, что сейчас у игроков: на сервере и на itch.io.</td><td>Только при выпуске версии.</td></tr>
+        <tr><td class="k">dev</td><td>Рабочая версия: здесь копятся правки.</td><td>Каждый день.</td></tr>
+        <tr><td class="k">временная ветка от dev</td><td>Большая или рискованная идея, например новое оружие.</td><td>Зашла — сливается в dev. Не зашла — удаляется.</td></tr>
+      </tbody>
+    </table></div>
+    <p>Каждый выпуск отмечается меткой (тегом) с номером версии, например <code>v0.5.2</code>. Так всегда видно, какой код у игроков, и можно откатиться.</p>
+    <p class="note">Почему не отдельная ветка «локальная сборка». Одна и та же правка понадобилась бы в обеих ветках. Ветки быстро разошлись бы, начались бы конфликты и забытые переносы. Один код с двумя режимами проще.</p>
+  </article>
+
+  <article id="v-daily">
+    <h2>Каждый день</h2>
+    <ol>
+      <li>Работаешь в ветке <code>dev</code>.</li>
+      <li>Правишь код или числа в <code>cfg.gd</code>. Если менял числа баланса — поднимаешь <code>BALANCE_VERSION</code>.</li>
+      <li>Проверяешь у себя (см. ниже).</li>
+      <li>Сохраняешь правки коммитом в <code>dev</code> и пушишь на GitHub. Можно попросить Claude: «закоммить и запушь в dev».</li>
+    </ol>
+  </article>
+
+  <article id="v-local">
+    <h2>Проверка у себя — без сервера и itch.io</h2>
+    <h3>Одиночная игра</h3>
+    <p>В Godot запусти игру (F5) и нажми «Играть с ботами». Итоги раунда запишутся в <code>Z:\Godot\Atacoola_stats</code> с пометкой «одиночная игра».</p>
+    <h3>Сеть на одном компьютере</h3>
+    <ol>
+      <li>Запусти сервер (из PowerShell):
+        <pre><code>&amp; "$env:USERPROFILE\Desktop\Godot_v4.7.1-stable_win64.exe" --headless --path Z:\Godot\Atacoola -- --server</code></pre>
+      </li>
+      <li>Запусти игру из Godot (F5) или вторым окном:
+        <pre><code>&amp; "$env:USERPROFILE\Desktop\Godot_v4.7.1-stable_win64.exe" --path Z:\Godot\Atacoola</code></pre>
+        В поле «Сервер» введи <code>localhost</code> и нажми «Играть онлайн». Второе окно — второй игрок.
+      </li>
+      <li>Сервер останавливается закрытием его окна (или Ctrl+C в PowerShell).</li>
+    </ol>
+    <p class="note">Итоги локального сервера тоже пишутся в <code>Z:\Godot\Atacoola_stats</code>, с пометкой «онлайн». Настоящие онлайн-раунды с VPS лежат отдельно, в подпапке <code>VPS</code>, поэтому не смешиваются.</p>
+  </article>
+
+  <article id="v-release">
+    <h2>Выпуск версии</h2>
+    <p>Когда в <code>dev</code> набралось несколько проверенных правок:</p>
+    <ol>
+      <li>Поднять <code>BALANCE_VERSION</code>, если менялся баланс.</li>
+      <li>Слить <code>dev</code> в <code>main</code> и поставить тег версии.</li>
+      <li>Выложить <code>main</code> на сервер (вкладка «Сервер и SSH» → «Выложить новую версию»).</li>
+      <li>Собрать веб-версию из того же кода и загрузить её на itch.io.</li>
+    </ol>
+    <p class="note gold"><b>Сервер и itch.io обновляются вместе, из одного кода.</b> Часть чисел телефон считает сам: движение, рывок, шкалу рывка. Если версии разойдутся, живые игроки и боты будут играть по разным правилам.</p>
+    <p>Шаги 2–4, кроме загрузки на itch.io, может сделать Claude: «выпусти версию».</p>
+  </article>
+
+  <article id="v-rules">
+    <h2>Правила</h2>
+    <ul>
+      <li>В <code>main</code> напрямую не коммитим, только слияние из <code>dev</code> при выпуске.</li>
+      <li>Сборки (<code>builds/</code>) и статистика в git не попадают.</li>
+      <li>Репозиторий открытый: адреса сервера, ключи и пароли в него не кладём. Вкладка «Сервер и SSH» этого документа хранится только локально и на странице ГДД, в репозиторий она не попадает.</li>
     </ul>
   </article>
 </section>

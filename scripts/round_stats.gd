@@ -1,7 +1,7 @@
 extends RefCounted
 ## Статистика раунда для настройки баланса.
 ## Пока идёт раунд — копит события (гибели, покупки, смена лидера, опасности) и счёт по ходу раунда,
-## в конце пишет итоги в папку C.STATS_DIR:
+## в конце пишет итоги в папку итогов (см. C.STATS_DIRS и stats_dir()):
 ##   rounds.txt — для чтения глазами;
 ##   rounds.csv — таблица: строка = один серфер в одном раунде;
 ##   events.csv — таблица: строка = одно событие раунда (кто кого убил, кто когда покупал оружие и т.д.).
@@ -265,13 +265,21 @@ func _csv_row(s: Node2D, place: int, online: bool, humans: int, gap: int) -> Pac
 	return out
 
 
+## Папка итогов: первая из C.STATS_DIRS, над которой есть папка (диск Z на ПК, /var/lib/atacoola на VPS),
+## иначе — папка данных игры user://stats.
+static func stats_dir() -> String:
+	for d in C.STATS_DIRS:
+		if DirAccess.dir_exists_absolute(d.get_base_dir()) and \
+				(DirAccess.dir_exists_absolute(d) or DirAccess.make_dir_recursive_absolute(d) == OK):
+			return d
+	DirAccess.make_dir_recursive_absolute("user://stats")
+	return "user://stats"
+
+
 ## Дописать текст в файл в папке итогов. header пишется, только если файла ещё нет.
 ## Если у таблицы поменялись колонки — старый файл переименовывается (…_old_дата.csv), начинается новый.
 func write_file(file_name: String, text: String, header: String) -> void:
-	var dir := C.STATS_DIR
-	if DirAccess.make_dir_recursive_absolute(dir) != OK and not DirAccess.dir_exists_absolute(dir):
-		dir = "user://stats"  # диска Z нет (другой компьютер) — пишем в папку игры
-		DirAccess.make_dir_recursive_absolute(dir)
+	var dir := stats_dir()
 	var path := dir.path_join(file_name)
 	if header != "" and FileAccess.file_exists(path):
 		var old := FileAccess.open(path, FileAccess.READ)
