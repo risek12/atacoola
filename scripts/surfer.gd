@@ -20,6 +20,7 @@ var streak_t := 0.0  # сколько секунд серфер плавает �
 var lives := C.LIVES
 var respawn_timer := 0.0  # > 0 — серфер погиб и скоро вернётся на лежак
 var bomb_cd := 0.0        # перезарядка бомбы, сек
+var free_bomb := true     # первая бомба раунда бесплатная
 var invuln := 0.0         # > 0 — бессмертие от кубка, сколько секунд осталось
 var rockets := C.ROCKET_START  # сколько ракет при себе (стартовый набор + покупка на пляже)
 var back_holding := false # палец на пляже (нижней полосе), пока серфер в воде
@@ -475,8 +476,6 @@ func _draw() -> void:
 			draw_line(Vector2(12, 30), Vector2(22, 48), Color.WHITE, 3.0)
 	draw_circle(Vector2(0, 2), 14, color)
 	draw_circle(Vector2(0, -14), 9, Color(0.95, 0.78, 0.6))
-	if self == game.player:
-		draw_arc(Vector2.ZERO, 30, 0, TAU, 32, Color.WHITE, 3.0)
 	if invuln > 0.0 and (invuln > 1.0 or int(invuln * 8.0) % 2 == 0):
 		# бессмертие от кубка: золотое сияние (мигает в последнюю секунду)
 		draw_circle(Vector2.ZERO, 34, Color(1, 0.85, 0.2, 0.25))

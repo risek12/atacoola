@@ -27,6 +27,8 @@ var aim_pos := Vector2.ZERO # куда сейчас наведён прицел 
 var aim_screen := Vector2.ZERO  # где прицел на экране (палец/мышь)
 var aim_shown := false      # прицел уже наводили (мышью или пальцем) — можно рисовать круг
 var aim_held := false       # палец на экране: бомба упадёт, когда его отпустят
+var sling_drag := false     # игрок тянет резинку рогатки
+var sling_pull := Vector2.ZERO  # насколько и куда натянута резинка (на экране, от точки покоя)
 var touch_down := false     # палец на экране (управление серфером)
 var touch_start := Vector2.ZERO  # где палец коснулся экрана (для свайпа)
 var touch_time := 0.0       # когда коснулся
@@ -114,6 +116,9 @@ func _ready() -> void:
 	rocket_button.pressed.connect(_on_buy_rocket)
 	_load_coins()
 	_update_zones()
+	_make_dead_tint()
+	_make_aim_layer()
+	_style_bomb_button()
 	ping_label = Label.new()
 	ping_label.position = Vector2(24, 96)
 	ping_label.add_theme_font_size_override("font_size", 30)
@@ -149,6 +154,14 @@ func _ready() -> void:
 
 
 var leader: Node2D = null  # у кого больше всех очков — носит корону
+var death_screen: ColorRect = null    # красный экран «Убит» (создаётся при первой гибели)
+var death_label: RichTextLabel = null
+var death_timer := 0.0
+var rocket_trail: Array = []          # облачка дыма за ракетами: {pos, life}
+var booms: Array = []                 # большие взрывы (серфера сбила ракета): {pos, life}
+var dead_tint: ColorRect = null       # «серое поле», пока игрок мёртв (шейдер обесцвечивает всё под ним)
+var dead_amount := 0.0                # насколько поле сейчас обесцвечено (плавно 0 → DEAD_DESATURATION)
+var aim_canvas: Node2D = null         # прицел бомбы — поверх серого поля, в настоящих цветах
 
 
 ## Убрать всё от прошлого раунда.
@@ -164,6 +177,8 @@ func _clear_round() -> void:
 		big_shark = null
 	pickups.clear()
 	rocket_shots.clear()
+	rocket_trail.clear()
+	booms.clear()
 	surfers.clear()
 	sharks.clear()
 	_shark_nodes.clear()
@@ -295,8 +310,10 @@ func _update_view(delta: float) -> void:
 	queue_redraw()
 	beach_layer.queue_redraw()
 	overlay.queue_redraw()
-	bomb_button.position.y = 1641.0 + beach_dy()  # кнопки едут вместе с пляжем
-	rocket_button.position.y = 1641.0 + beach_dy()
+	aim_canvas.queue_redraw()
+	_update_dead_tint(delta)
+	bomb_button.position = Vector2(C.lane_x(C.PLAYER_LANE) - C.ICON_BUTTON_SIZE - 8.0, 1641.0 + beach_dy())  # кнопки едут вместе с пляжем
+	rocket_button.position = Vector2(C.lane_x(C.PLAYER_LANE) + 8.0, 1641.0 + beach_dy())
 	_update_rocket_ui()
 	ping_label.visible = Net.is_client() and Net.ping_ms >= 0.0
 	if ping_label.visible:
@@ -310,6 +327,8 @@ func _unhandled_input(event: InputEvent) -> void:
 		return
 	if player == null:
 		return
+	if C.BOMB_SLINGSHOT and _sling_input(event):
+		return  # рогатка забрала касание
 	if aiming:
 		_aim_input(event)  # прицеливание работает и после гибели
 		return
@@ -648,19 +667,22 @@ func lightning_threat_y(pos: Vector2) -> float:
 ## Кнопка видна, пока игрок сидит на лежаке или погиб (тогда бросок дороже).
 func _update_bomb_button() -> void:
 	var show_it: bool = state == State.PLAYING and player != null and (player.on_lounger() or not player.is_alive())
-	bomb_button.visible = show_it
-	if not show_it:
+	bomb_button.visible = show_it and not C.BOMB_SLINGSHOT
+	if not show_it or C.BOMB_SLINGSHOT:
 		aiming = false
 		return
+	bomb_button.text = ""  # кнопка — значок бомбы, подпись рисуется в _draw_bomb_btn
 	if aiming:
-		bomb_button.text = "Отмена"
 		bomb_button.disabled = false
 	elif player.bomb_cd > 0.0:
-		bomb_button.text = "Бомба %d с" % ceili(player.bomb_cd)
 		bomb_button.disabled = true
 	else:
-		bomb_button.text = "Бомба −%d" % bomb_cost(player)
 		bomb_button.disabled = player.score < bomb_cost(player)
+	# доступная кнопка мягко пульсирует, чтобы её было видно сразу
+	var pulse := 1.0 + (0.06 * sin(time_passed * 6.0) if not bomb_button.disabled and not aiming else 0.0)
+	bomb_button.pivot_offset = bomb_button.size * 0.5
+	bomb_button.queue_redraw()  # для мигающего значка бесплатной бомбы
+	bomb_button.scale = Vector2.ONE * pulse
 
 
 ## Нажатие на кнопку: включает выбор места (повторное нажатие — отмена).
@@ -681,9 +703,14 @@ func rocket_cost() -> int:
 	return by_rate(C.ROCKET_COST)
 
 
-## Стоимость броска (база × ставка; после гибели — × BOMB_DEAD_COST_MULT).
-func bomb_cost(s: Node2D) -> int:
+## Обычная цена броска (база × ставка; после гибели — × BOMB_DEAD_COST_MULT). От неё считается награда.
+func bomb_price(s: Node2D) -> int:
 	return by_rate(C.BOMB_COST) * (C.BOMB_DEAD_COST_MULT if not s.is_alive() else 1)
+
+
+## Сколько бросок стоит сейчас: первая бомба раунда бесплатная.
+func bomb_cost(s: Node2D) -> int:
+	return 0 if s.free_bomb else bomb_price(s)
 
 
 ## Прицеливание: круг взрыва следует за мышью или пальцем.
@@ -714,9 +741,148 @@ func _aim_ok(p: Vector2) -> bool:
 	return p.y > wall_y and p.y < C.SHORE_Y + beach_dy()
 
 
+# ---------------- Рогатка ----------------
+
+## Можно ли сейчас стрелять из рогатки: игрок на лежаке или погиб (но не выбыл).
+func _sling_ready() -> bool:
+	return state == State.PLAYING and player != null and (player.on_lounger() or (not player.is_alive() and not player.is_out()))
+
+
+## Точка покоя резинки в координатах поля (рогатка «прилипает» к низу экрана вместе с пляжем).
+func _sling_rest() -> Vector2:
+	return Vector2(C.SLING_X, C.SLING_Y + beach_dy())
+
+
+## Та же точка на экране (куда касается палец).
+func _sling_screen() -> Vector2:
+	return get_viewport().canvas_transform * _sling_rest()
+
+
+## Куда упадёт бомба при текущем натяжении: направление — против натяжения,
+## дальность — от натяжения (полное натяжение прямо вниз — до самого вала).
+func _sling_target() -> Vector2:
+	var n := clampf((sling_pull.length() - C.SLING_MIN_PULL) / (C.SLING_MAX_PULL - C.SLING_MIN_PULL), 0.0, 1.0)
+	var reach := C.SHORE_Y - (wall_y + C.WALL_GAP)
+	var dist := lerpf(150.0, reach, n)
+	var t := Vector2(C.SLING_X, C.SHORE_Y) - sling_pull.normalized() * dist
+	t.y = maxf(t.y, wall_y + 20.0)
+	return t
+
+
+## Высота дуги: дальний бросок — выше.
+func _sling_arc_height(from: Vector2, to: Vector2) -> float:
+	return C.SLING_ARC_HEIGHT * clampf(from.distance_to(to) / 1200.0, 0.3, 1.0)
+
+
+func _sling_input(event: InputEvent) -> bool:
+	if not _sling_ready():
+		sling_drag = false
+		return false
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+		if event.pressed:
+			if event.position.distance_to(_sling_screen()) > C.SLING_GRAB_RADIUS:
+				return false
+			if player.score < bomb_cost(player):
+				_add_floater(_sling_rest() + Vector2(0, -120), "Не хватает очков", Color(0.9, 0.9, 0.9))
+				return true
+			sling_drag = true
+			sling_pull = Vector2.ZERO
+			sfx.play("click", 0.0, 0.0)
+			return true
+		if sling_drag:
+			sling_drag = false
+			if sling_pull.length() >= C.SLING_MIN_PULL:
+				var t := _sling_target()
+				if _aim_ok(t):
+					_act("bomb", t)
+				else:
+					_add_floater(t, "Только в море!", Color(0.9, 0.9, 0.9))
+			sling_pull = Vector2.ZERO
+			return true
+	elif event is InputEventMouseMotion and sling_drag:
+		sling_pull = (event.position - _sling_screen()).limit_length(C.SLING_MAX_PULL)
+		return true
+	return false
+
+
+## Большая деревянная рогатка у лежака, резинка, бомба в кожанке; пока тянешь — дуга полёта и прицел.
+func _draw_slingshot(ci: CanvasItem) -> void:
+	if not _sling_ready():
+		return
+	var rest := _sling_rest()
+	var wood := Color(0.55, 0.33, 0.15)
+	var dark := Color(0.35, 0.2, 0.08)
+	var left := rest + Vector2(-46, -6)
+	var right := rest + Vector2(46, -6)
+	var fork := rest + Vector2(0, 60)
+	var foot := rest + Vector2(0, 150)
+	# ствол и рожки
+	ci.draw_line(foot, fork, dark, 26.0)
+	ci.draw_line(foot, fork, wood, 18.0)
+	for tip in [left, right]:
+		ci.draw_line(fork, tip, dark, 22.0)
+		ci.draw_line(fork, tip, wood, 15.0)
+		ci.draw_circle(tip, 11.0, dark)
+	var affordable: bool = player.score >= bomb_cost(player)
+	var pouch := rest
+	if sling_drag:
+		pouch = rest + sling_pull  # резинка тянется за пальцем (на экране и в поле сдвиг одинаковый)
+	# резинка: задняя половина, бомба, передняя половина
+	var band := Color(0.25, 0.12, 0.06)
+	ci.draw_line(right, pouch, band, 7.0)
+	var a := 1.0
+	if bomb_cost(player) == 0 and not sling_drag:
+		a = 0.55 + 0.45 * sin(time_passed * 9.0)  # первая бомба бесплатная — мигает
+	if not affordable:
+		a = 0.35
+	_draw_bomb_icon_on(ci, pouch, 1.0, a)
+	ci.draw_line(left, pouch, band, 7.0)
+	# подпись: цена или «даром»
+	var cost := bomb_cost(player)
+	var cap := "даром" if cost == 0 else str(cost)
+	var cy := foot.y + 28.0
+	ci.draw_string_outline(font, Vector2(rest.x - 80, cy), cap, HORIZONTAL_ALIGNMENT_CENTER, 160, 30, 7, Color(0, 0, 0, 0.85))
+	ci.draw_string(font, Vector2(rest.x - 80, cy), cap, HORIZONTAL_ALIGNMENT_CENTER, 160, 30, Color.WHITE if affordable else Color(0.7, 0.7, 0.7))
+	if not sling_drag or sling_pull.length() < C.SLING_MIN_PULL:
+		return
+	# дуга полёта пунктиром и зона падения с прицелом
+	var t := _sling_target()
+	var ok := _aim_ok(t)
+	var h := _sling_arc_height(rest, t)
+	for i in range(1, 16):
+		var k := i / 16.0
+		var p := rest.lerp(t, k) - Vector2(0, sin(PI * k) * h)
+		ci.draw_circle(p, lerpf(7.0, 4.0, k), Color(1, 1, 1, 0.9) if ok else Color(0.7, 0.7, 0.7, 0.7))
+	var r := C.BOMB_RADIUS
+	if ok:
+		ci.draw_circle(t, r, Color(1, 0.15, 0.1, 0.18))
+		ci.draw_arc(t, r, 0, TAU, 48, Color(1, 0.2, 0.15, 0.9), 4.0)
+		var col := Color(1, 1, 1, 0.95)
+		ci.draw_arc(t, r * 0.45, 0, TAU, 32, col, 3.0)
+		for d in [Vector2.RIGHT, Vector2.LEFT, Vector2.UP, Vector2.DOWN]:
+			ci.draw_line(t + d * r * 0.2, t + d * r * 0.85, col, 3.0)
+		ci.draw_circle(t, 4.0, Color(1, 0.2, 0.15))
+	else:
+		ci.draw_arc(t, r, 0, TAU, 40, Color(0.7, 0.7, 0.7, 0.8), 3.0)
+		ci.draw_line(t + Vector2(-21, -21), t + Vector2(21, 21), Color(0.9, 0.2, 0.2), 6.0)
+		ci.draw_line(t + Vector2(-21, 21), t + Vector2(21, -21), Color(0.9, 0.2, 0.2), 6.0)
+
+
+## Значок бомбы на любом слое (рогатка рисуется не на общем слое эффектов).
+func _draw_bomb_icon_on(ci: CanvasItem, c: Vector2, size: float, a: float) -> void:
+	var k := size * C.OBJECT_SCALE * 1.2
+	ci.draw_circle(c, 17.0 * k, Color(0.08, 0.08, 0.1, a))
+	ci.draw_circle(c + Vector2(-6, -6) * k, 5.0 * k, Color(1, 1, 1, 0.35 * a))
+	ci.draw_rect(Rect2(c + Vector2(-4, -22) * k, Vector2(8, 6) * k), Color(0.25, 0.25, 0.28, a))
+	ci.draw_line(c + Vector2(0, -22) * k, c + Vector2(7, -31) * k, Color(0.75, 0.6, 0.35, a), 3.0 * k)
+	ci.draw_circle(c + Vector2(8, -33) * k, (4.0 + 2.0 * sin(time_passed * 30.0)) * k, Color(1, 0.75, 0.15, a))
+
+
 ## Бросок бомбы любым серфером (игроком или ботом).
 func _throw_bomb(thrower: Node2D, target: Vector2) -> void:
 	var cost := bomb_cost(thrower)
+	var price := bomb_price(thrower)
+	thrower.free_bomb = false
 	var mult: float = C.BOMB_DEAD_REWARD_MULT if not thrower.is_alive() else C.BOMB_REWARD_MULT
 	thrower.score -= cost
 	thrower.stats["bomb_spent"] += cost
@@ -724,9 +890,12 @@ func _throw_bomb(thrower: Node2D, target: Vector2) -> void:
 	thrower.bomb_cd = C.BOMB_COOLDOWN
 	rs.on_buy(thrower, "бомба", cost)
 	target.x = C.wrap_x(target.x)  # поле кольцевое
-	bombs.append({"target": target, "t": 0.0, "reward": cost * mult, "thrower": thrower})
+	var bomb := {"target": target, "t": 0.0, "reward": price * mult, "thrower": thrower}
+	if C.BOMB_SLINGSHOT and thrower == player and not Net.is_server():
+		bomb["from"] = _sling_rest()  # бомба игрока летит по дуге от рогатки
+	bombs.append(bomb)
 	snd("bomb_throw", thrower, 2.0)
-	_add_floater(Vector2(C.lane_x(thrower.lane), C.LOUNGER_Y - 60.0 + beach_dy()), "−%d" % cost, Color(1, 0.6, 0.3))
+	_add_floater(Vector2(C.lane_x(thrower.lane), C.LOUNGER_Y - 60.0 + beach_dy()), "Бесплатно!" if cost == 0 else "−%d" % cost, Color(1, 0.6, 0.3))
 
 
 ## Боты тоже бросают бомбы: с лежака или после гибели, в серферов в воде (и в игрока).
@@ -913,7 +1082,7 @@ func _death_sound(s: Node2D, cause: String) -> void:
 
 
 ## Гибель серфера. killer — кто убил оружием (для мести). Возвращает false, если серфер бессмертен.
-func _eliminate(s: Node2D, floater_text: String, player_message: String, killer: Node2D = null) -> bool:
+func _eliminate(s: Node2D, floater_text: String, _player_message: String, killer: Node2D = null) -> bool:
 	if s.is_invulnerable():
 		rs.on_save(s)
 		return false  # бессмертие от кубка или рывка — никакие угрозы не страшны
@@ -944,10 +1113,7 @@ func _eliminate(s: Node2D, floater_text: String, player_message: String, killer:
 	_death_sound(s, floater_text)
 	var text := floater_text if lost + loot < 1.0 else "%s −%d" % [floater_text, int(lost) + loot]
 	_add_floater(s.position, text, Color(1, 0.3, 0.3))
-	if s.lives > 0:
-		msg_to(s, "%s\nВозврат через %d с" % [player_message, int(C.RESPAWN_DELAY)], 2.0)
-	else:
-		msg_to(s, "%s\nЖизни кончились" % player_message, 2.5)
+	death_screen_to(s, floater_text, killer.display_name if killer else "")
 	return true
 
 
@@ -964,12 +1130,9 @@ func _update_rocket_ui() -> void:
 	rocket_button.visible = on_land
 	if not on_land:
 		return
-	if player.rockets >= C.ROCKET_MAX:
-		rocket_button.text = "Ракет %d/%d" % [player.rockets, C.ROCKET_MAX]
-		rocket_button.disabled = true
-	else:
-		rocket_button.text = "Ракета −%d" % rocket_cost()
-		rocket_button.disabled = player.score < rocket_cost()
+	rocket_button.text = ""  # кнопка — значок ракеты, подпись рисуется в _draw_rocket_btn
+	rocket_button.disabled = player.rockets >= C.ROCKET_MAX or player.score < rocket_cost()
+	rocket_button.queue_redraw()
 
 
 func _on_buy_rocket() -> void:
@@ -1166,6 +1329,7 @@ func _update_rockets(delta: float) -> void:
 					var kill_mult := _weapon_kill_mult(shooter, s)  # заодно надписи «Лидер сбит!» / «Месть!»
 					if _eliminate(s, "Ракета!", "Тебя сбил ракетой\n%s!" % shooter.display_name, shooter):
 						_weapon_reward(shooter, int(by_rate(C.ROCKET_KILL_REWARD) * kill_mult), "Сбит! +%d")
+						fx("boom", s.position)  # серфера сбило — большой взрыв на его месте
 					hit = true
 					break
 		if hit:
@@ -1321,6 +1485,15 @@ func _update_fireworks(delta: float) -> void:
 
 
 func _update_effects(delta: float) -> void:
+	_update_death_screen(delta)
+	for r in rocket_shots:
+		rocket_trail.append({"pos": r["pos"] - Vector2(r["dir"] * 34.0, 0.0), "life": C.ROCKET_TRAIL_LIFE})
+	for t in rocket_trail:
+		t["life"] -= delta
+	rocket_trail = rocket_trail.filter(func(t): return t["life"] > 0.0)
+	for b in booms:
+		b["life"] -= delta
+	booms = booms.filter(func(b): return b["life"] > 0.0)
 	for sp in sparks:
 		sp["pos"] += sp["vel"] * delta
 		sp["vel"] += Vector2(0, 300) * delta
@@ -1382,6 +1555,10 @@ func _fit_to_screen(delta: float) -> void:
 		elif aim_screen.y > vp.y - C.AIM_EDGE_BOTTOM:
 			push = -(aim_screen.y - (vp.y - C.AIM_EDGE_BOTTOM)) / C.AIM_EDGE_BOTTOM
 		cam_scroll = clampf(cam_scroll + clampf(push, -1.0, 1.0) * C.AIM_SCROLL_SPEED * delta, 0.0, max_scroll)
+	elif sling_drag and sling_pull.length() >= C.SLING_MIN_PULL:
+		# тянешь рогатку — камера едет так, чтобы точка падения была видна
+		var want := clampf(vp.y * 0.35 - _sling_target().y - base_y, 0.0, max_scroll)
+		cam_scroll = lerpf(cam_scroll, want, 1.0 - exp(-6.0 * delta))
 	elif bombs.any(func(b): return b["thrower"] == player):
 		# бомба игрока ещё летит — камера ждёт на месте броска, чтобы был виден взрыв
 		cam_scroll = clampf(cam_scroll, 0.0, max_scroll)
@@ -1490,8 +1667,8 @@ func _draw_beach() -> void:
 			b.draw_circle(Vector2(cx - 63 + i * 21, ly + 30), 7.5, dot_col)
 		if s.respawn_timer > 0.0:
 			# отсчёт до возвращения на лежак
-			b.draw_circle(Vector2(cx, ly - 12), 33, Color(0, 0, 0, 0.6))
-			b.draw_string(font, Vector2(cx - 33, ly + 3), str(ceili(s.respawn_timer)), HORIZONTAL_ALIGNMENT_CENTER, 66, 42, Color.WHITE)
+			b.draw_circle(Vector2(cx, ly - 12), 43, Color(0, 0, 0, 0.6))
+			b.draw_string(font, Vector2(cx - 43, ly + 8), str(ceili(s.respawn_timer)), HORIZONTAL_ALIGNMENT_CENTER, 86, 55, Color.WHITE)
 		elif s.is_out():
 			b.draw_rect(r, Color(0, 0, 0, 0.45))  # выбыл — лежак затемнён
 		if player and s == player.nemesis:
@@ -1528,31 +1705,67 @@ func _draw_bomb(b: Dictionary) -> void:
 	var ring := lerpf(C.BOMB_RADIUS * 1.8, 0.0, k)
 	if ring > 3.0:
 		overlay.draw_arc(target, ring, 0, TAU, 40, Color(1, 0.1, 0.05, 0.6 + 0.4 * k), 6.0)
-	overlay.draw_circle(target, 6, Color(1, 0.2, 0.1))
-	var pos := Vector2(target.x, lerpf(-60.0, target.y, k * k))
+	_draw_bomb_icon(target, 1.0, 0.85)
 	var k2 := C.OBJECT_SCALE
+	if b.has("from"):
+		# из рогатки: летит по дуге, тень скользит по воде
+		var from: Vector2 = b["from"]
+		var ground := from.lerp(target, k)
+		var lift := sin(PI * k) * _sling_arc_height(from, target)
+		overlay.draw_circle(ground, 14 * k2, Color(0, 0, 0, 0.25))
+		var grow := 1.0 + 0.6 * sin(PI * k)
+		overlay.draw_circle(ground - Vector2(0, lift), 18 * k2 * grow, Color(0.1, 0.1, 0.1))
+		overlay.draw_circle(ground - Vector2(0, lift) + Vector2(9, -18) * k2 * grow, 4.5 * k2 * grow, Color(1, 0.7, 0.1))
+		return
+	var pos := Vector2(target.x, lerpf(-60.0, target.y, k * k))
 	overlay.draw_circle(pos, 18 * k2, Color(0.1, 0.1, 0.1))
 	overlay.draw_circle(pos + Vector2(9, -18) * k2, 4.5 * k2, Color(1, 0.7, 0.1))
 
 
+## Значок бомбы: чёрный шар с фитилём и огоньком. size — масштаб, a — прозрачность.
+func _draw_bomb_icon(c: Vector2, size: float, a: float) -> void:
+	var k := size * C.OBJECT_SCALE
+	overlay.draw_circle(c, 17.0 * k, Color(0.08, 0.08, 0.1, a))
+	overlay.draw_circle(c + Vector2(-6, -6) * k, 5.0 * k, Color(1, 1, 1, 0.35 * a))  # блик
+	overlay.draw_rect(Rect2(c + Vector2(-4, -22) * k, Vector2(8, 6) * k), Color(0.25, 0.25, 0.28, a))  # горлышко
+	overlay.draw_line(c + Vector2(0, -22) * k, c + Vector2(7, -31) * k, Color(0.75, 0.6, 0.35, a), 3.0 * k)  # фитиль
+	var spark := 4.0 + 2.0 * sin(time_passed * 30.0)
+	overlay.draw_circle(c + Vector2(8, -33) * k, spark * k, Color(1, 0.75, 0.15, a))
+
+
+## Значок молнии: жёлтый зигзаг с тёмной обводкой.
+func _draw_bolt_icon(c: Vector2, size: float, a: float) -> void:
+	var k := size * C.OBJECT_SCALE
+	var pts := PackedVector2Array()
+	for p in [Vector2(4, -26), Vector2(-12, 3), Vector2(-1, 3), Vector2(-6, 26), Vector2(12, -5), Vector2(1, -5), Vector2(8, -26)]:
+		pts.append(c + p * k)
+	overlay.draw_colored_polygon(pts, Color(1, 0.92, 0.3, a))
+	pts.append(pts[0])
+	overlay.draw_polyline(pts, Color(0.35, 0.25, 0.0, a), 2.5 * k)
+
+
 ## Подсказка в режиме прицеливания: пляж затемнён, сверху надпись.
-func _draw_aiming() -> void:
-	overlay.draw_rect(Rect2(0, C.SHORE_Y + beach_dy(), C.W, C.LOUNGER_Y - C.SHORE_Y - 45.0), Color(0, 0, 0, 0.25))
+func _draw_aiming(ci: CanvasItem) -> void:
+	ci.draw_rect(Rect2(0, C.SHORE_Y + beach_dy(), C.W, C.LOUNGER_Y - C.SHORE_Y - 45.0), Color(0, 0, 0, 0.25))
 	var y := maxf(wall_y, view_top + 160.0) + 45.0  # под верхней панелью, даже если вал выше экрана
-	overlay.draw_rect(Rect2(165, y - 42, 750, 60), Color(0, 0, 0, 0.55))
-	overlay.draw_string(font, Vector2(165, y), "Наведи и отпусти — туда упадёт бомба", HORIZONTAL_ALIGNMENT_CENTER, 750, 36, Color(1, 0.85, 0.4))
+	ci.draw_rect(Rect2(165, y - 42, 750, 60), Color(0, 0, 0, 0.55))
+	ci.draw_string(font, Vector2(165, y), "Наведи и отпусти — туда упадёт бомба", HORIZONTAL_ALIGNMENT_CENTER, 750, 36, Color(1, 0.85, 0.4))
 	if not aim_shown:
 		return
-	# круг взрыва под прицелом: оранжевый — можно бросить, серый с крестом — нельзя (пляж)
+	var r := C.BOMB_RADIUS
 	if _aim_ok(aim_pos):
-		overlay.draw_circle(aim_pos, C.BOMB_RADIUS, Color(1, 0.45, 0.1, 0.25))
-		overlay.draw_arc(aim_pos, C.BOMB_RADIUS, 0, TAU, 40, Color(1, 0.55, 0.15, 0.95), 4.5)
-		overlay.draw_line(aim_pos + Vector2(-18, 0), aim_pos + Vector2(18, 0), Color.WHITE, 3.0)
-		overlay.draw_line(aim_pos + Vector2(0, -18), aim_pos + Vector2(0, 18), Color.WHITE, 3.0)
+		# зона взрыва — как у настоящей падающей бомбы, внутри прицел
+		ci.draw_circle(aim_pos, r, Color(1, 0.15, 0.1, 0.18))
+		ci.draw_arc(aim_pos, r, 0, TAU, 48, Color(1, 0.2, 0.15, 0.9), 4.0)
+		var col := Color(1, 1, 1, 0.95)
+		ci.draw_arc(aim_pos, r * 0.45, 0, TAU, 32, col, 3.0)
+		for d in [Vector2.RIGHT, Vector2.LEFT, Vector2.UP, Vector2.DOWN]:
+			ci.draw_line(aim_pos + d * r * 0.2, aim_pos + d * r * 0.85, col, 3.0)
+		ci.draw_circle(aim_pos, 4.0, Color(1, 0.2, 0.15))
 	else:
-		overlay.draw_arc(aim_pos, C.BOMB_RADIUS, 0, TAU, 40, Color(0.7, 0.7, 0.7, 0.8), 3.0)
-		overlay.draw_line(aim_pos + Vector2(-21, -21), aim_pos + Vector2(21, 21), Color(0.9, 0.2, 0.2), 6.0)
-		overlay.draw_line(aim_pos + Vector2(-21, 21), aim_pos + Vector2(21, -21), Color(0.9, 0.2, 0.2), 6.0)
+		ci.draw_arc(aim_pos, r, 0, TAU, 40, Color(0.7, 0.7, 0.7, 0.8), 3.0)
+		ci.draw_line(aim_pos + Vector2(-21, -21), aim_pos + Vector2(21, 21), Color(0.9, 0.2, 0.2), 6.0)
+		ci.draw_line(aim_pos + Vector2(-21, 21), aim_pos + Vector2(21, -21), Color(0.9, 0.2, 0.2), 6.0)
 
 
 ## Торнадо: перед вылетом на месте появления мигает красная стрелка, потом летит воронка
@@ -1600,6 +1813,7 @@ func _draw_lightning_once() -> void:
 		var ring := lerpf(C.LIGHTNING_RADIUS * 1.8, 0.0, k)
 		if ring > 3.0:
 			overlay.draw_arc(target, ring, 0, TAU, 40, Color(1, 1, 0.7, 0.6 + 0.4 * k), 6.0)
+		_draw_bolt_icon(target, 1.0, 0.9)
 	for f in flashes:
 		var target: Vector2 = f["target"]
 		var a: float = f["life"] / 0.3
@@ -1616,8 +1830,12 @@ func _draw_lightning_once() -> void:
 		overlay.draw_circle(target, C.LIGHTNING_RADIUS * (1.2 - a * 0.4), Color(1, 1, 0.8, a * 0.6))
 
 
-## Ракеты: корпус с носом и огнём из сопла.
+## Ракеты: дымный след (видно, откуда выпущена), корпус с носом и огнём из сопла.
 func _draw_rockets() -> void:
+	for t in rocket_trail:
+		var k: float = t["life"] / C.ROCKET_TRAIL_LIFE  # 1 — свежее облачко, 0 — растаяло
+		var r := lerpf(16.0, 5.0, k)
+		overlay.draw_circle(t["pos"], r, Color(0.92, 0.92, 0.95, 0.45 * k))
 	for r in rocket_shots:
 		for ox in C.ring_copies(r["pos"].x, 80.0):
 			_draw_rocket(r["pos"] + Vector2(ox, 0.0), r["dir"])
@@ -1632,13 +1850,25 @@ func _draw_rocket(p: Vector2, d: float) -> void:
 	overlay.draw_set_transform(Vector2.ZERO)
 
 
+## Большой взрыв: огненный шар растёт и гаснет, вокруг — белое ударное кольцо.
+func _draw_booms() -> void:
+	for b in booms:
+		var t: float = 1.0 - b["life"] / C.BOOM_TIME  # 0 → 1
+		var p: Vector2 = b["pos"]
+		var r := lerpf(20.0, b.get("r", C.BOOM_RADIUS), sqrt(t))
+		var a := 1.0 - t
+		overlay.draw_circle(p, r, Color(1.0, 0.45, 0.1, 0.75 * a))
+		overlay.draw_circle(p, r * 0.65, Color(1.0, 0.8, 0.25, 0.85 * a))
+		overlay.draw_circle(p, r * 0.3, Color(1, 1, 0.9, a))
+		overlay.draw_arc(p, r * 1.35, 0, TAU, 40, Color(1, 1, 1, 0.7 * a), 5.0)
+
+
 func _draw_overlay() -> void:
 	_draw_tornadoes()
+	_draw_booms()
 	_draw_rockets()
 	_draw_lightning()
 	_draw_bombs()
-	if aiming:
-		_draw_aiming()
 	for sp in sparks:
 		var c: Color = sp["color"]
 		c.a = clampf(sp["life"], 0.0, 1.0)
@@ -1692,6 +1922,200 @@ func snd_me(s: Node2D, sound: String, db := 0.0, jitter := 0.0) -> void:
 		sfx.play(sound, db, jitter)
 
 
+## Чем убит (для экрана смерти) — по короткой надписи гибели.
+const DEATH_HOW := {"Ам!": "акулой", "Ам!!!": "большой акулой", "Бах!": "молнией", "Вжух!": "торнадо",
+	"Смыло!": "волной", "Бум!": "бомбой", "Ракета!": "ракетой"}
+
+
+## Экран смерти — только погибшему серферу s. cause — короткая надпись гибели, killer — ник убийцы или "".
+func death_screen_to(s: Node2D, cause: String, killer: String) -> void:
+	if not _is_human(s):
+		return
+	var how: String = DEATH_HOW.get(cause, "")
+	var after := "Возврат через %d с" % int(C.RESPAWN_DELAY) if s.lives > 0 else "Жизни кончились"
+	if Net.is_server():
+		_events.append(["d", how, killer, after, s.world_lane])
+	else:
+		_show_death_screen(how, killer, after)
+
+
+## Красная полупрозрачная вспышка на DEATH_SCREEN_TIME секунд: «УБИТ», чем и кем.
+func _show_death_screen(how: String, killer: String, after: String) -> void:
+	if death_screen == null:
+		_make_death_screen()
+	var lines := "[font_size=120]УБИТ[/font_size]"
+	if how != "":
+		lines += "\n[font_size=64]%s[/font_size]" % how
+	if killer != "":
+		lines += "\n[font_size=72][color=#ffe08a]%s[/color][/font_size]" % killer
+	lines += "\n[font_size=36]%s[/font_size]" % after
+	death_label.text = "[center]%s[/center]" % lines
+	death_timer = C.DEATH_SCREEN_TIME
+	death_screen.modulate.a = 0.0
+	death_screen.show()
+
+
+func _make_death_screen() -> void:
+	death_screen = ColorRect.new()
+	death_screen.color = Color(0.85, 0.05, 0.05, C.DEATH_SCREEN_ALPHA)
+	death_screen.set_anchors_preset(Control.PRESET_FULL_RECT)
+	death_screen.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	death_label = RichTextLabel.new()
+	death_label.bbcode_enabled = true
+	death_label.fit_content = true
+	death_label.scroll_active = false
+	death_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	death_label.set_anchors_preset(Control.PRESET_CENTER)
+	death_label.anchor_left = 0.0
+	death_label.anchor_right = 1.0
+	death_label.offset_left = 0.0
+	death_label.offset_right = 0.0
+	death_label.offset_top = -260.0
+	death_label.offset_bottom = 260.0
+	death_label.add_theme_color_override("default_color", Color.WHITE)
+	death_label.add_theme_color_override("font_outline_color", Color(0.3, 0, 0))
+	death_label.add_theme_constant_override("outline_size", 14)
+	death_screen.add_child(death_label)
+	$HUD.add_child(death_screen)
+	death_screen.hide()
+
+
+## Слой обесцвечивания: всё игровое поле под ним, кнопки, прицел и надписи — над ним.
+func _make_dead_tint() -> void:
+	var layer := CanvasLayer.new()
+	layer.layer = 1
+	add_child(layer)
+	move_child(layer, 0)  # раньше HUD и UI в дереве — значит, рисуется под ними
+	dead_tint = ColorRect.new()
+	dead_tint.set_anchors_preset(Control.PRESET_FULL_RECT)
+	dead_tint.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var mat := ShaderMaterial.new()
+	var sh := Shader.new()
+	sh.code = """shader_type canvas_item;
+uniform sampler2D screen_tex : hint_screen_texture, filter_linear;
+uniform float amount = 0.0;
+void fragment() {
+	vec4 c = texture(screen_tex, SCREEN_UV);
+	float g = dot(c.rgb, vec3(0.299, 0.587, 0.114));
+	COLOR = vec4(mix(c.rgb, vec3(g), amount), 1.0);
+}"""
+	mat.shader = sh
+	dead_tint.material = mat
+	dead_tint.hide()
+	layer.add_child(dead_tint)
+
+
+## Пока игрок мёртв — поле плавно сереет, после возвращения так же плавно оживает.
+func _update_dead_tint(delta: float) -> void:
+	var dead: bool = state == State.PLAYING and player != null and not player.is_alive()
+	dead_amount = move_toward(dead_amount, C.DEAD_DESATURATION if dead else 0.0, delta * 2.5)
+	(dead_tint.material as ShaderMaterial).set_shader_parameter("amount", dead_amount)
+	dead_tint.visible = dead_amount > 0.001
+
+
+## Прицел бомбы рисуется на своём слое поверх серого поля, в тех же координатах, что и море.
+func _make_aim_layer() -> void:
+	var layer := CanvasLayer.new()
+	layer.layer = 1
+	layer.follow_viewport_enabled = true
+	add_child(layer)
+	aim_canvas = Node2D.new()
+	layer.add_child(aim_canvas)
+	aim_canvas.draw.connect(func():
+		if aiming:
+			_draw_aiming(aim_canvas)
+		if C.BOMB_SLINGSHOT:
+			_draw_slingshot(aim_canvas))
+
+
+## Кнопки «Бомба» и «Ракета» — квадратные значки над лежаком: бомба красная, ракета оранжевая.
+func _style_bomb_button() -> void:
+	_style_icon_button(bomb_button, Color(0.85, 0.15, 0.1), Color(1, 0.9, 0.6))
+	_style_icon_button(rocket_button, Color(0.95, 0.5, 0.1), Color(1, 0.95, 0.75))
+	bomb_button.draw.connect(_draw_bomb_btn)
+	rocket_button.draw.connect(_draw_rocket_btn)
+
+
+func _style_icon_button(btn: Button, bg: Color, border: Color) -> void:
+	btn.size = Vector2(C.ICON_BUTTON_SIZE, C.ICON_BUTTON_SIZE)
+	var normal := StyleBoxFlat.new()
+	normal.bg_color = bg
+	normal.set_corner_radius_all(26)
+	normal.set_border_width_all(5)
+	normal.border_color = border
+	var hover := normal.duplicate()
+	hover.bg_color = bg.lightened(0.12)
+	var pressed := normal.duplicate()
+	pressed.bg_color = bg.darkened(0.25)
+	var off := normal.duplicate()
+	off.bg_color = Color(0.35, 0.3, 0.3)
+	off.border_color = Color(0.6, 0.6, 0.6)
+	btn.add_theme_stylebox_override("normal", normal)
+	btn.add_theme_stylebox_override("hover", hover)
+	btn.add_theme_stylebox_override("pressed", pressed)
+	btn.add_theme_stylebox_override("disabled", off)
+
+
+## Подпись под значком (цена, «даром», «4/4»).
+func _btn_caption(btn: Button, text: String) -> void:
+	var y := btn.size.y - 12.0
+	btn.draw_string_outline(font, Vector2(0, y), text, HORIZONTAL_ALIGNMENT_CENTER, btn.size.x, 24, 6, Color(0, 0, 0, 0.8))
+	btn.draw_string(font, Vector2(0, y), text, HORIZONTAL_ALIGNMENT_CENTER, btn.size.x, 24, Color.WHITE)
+
+
+## Значок бомбы на кнопке. Первая бомба раунда бесплатная — значок мигает. В прицеле — крестик «отмена».
+func _draw_bomb_btn() -> void:
+	var btn := bomb_button
+	var c := btn.size * 0.5 + Vector2(-3, -6)
+	if aiming:
+		var w := Color(1, 1, 1)
+		btn.draw_line(c + Vector2(-24, -24), c + Vector2(24, 24), w, 9.0)
+		btn.draw_line(c + Vector2(-24, 24), c + Vector2(24, -24), w, 9.0)
+		_btn_caption(btn, "отмена")
+		return
+	if player == null:
+		return
+	var cost := bomb_cost(player)
+	var a := 1.0
+	if cost == 0 and not btn.disabled:
+		a = 0.55 + 0.45 * sin(time_passed * 9.0)  # бесплатная — мигает
+	var k := 1.15
+	btn.draw_circle(c, 22.0 * k, Color(0.08, 0.08, 0.1, a))
+	btn.draw_circle(c + Vector2(-8, -8) * k, 6.0 * k, Color(1, 1, 1, 0.4 * a))
+	btn.draw_rect(Rect2(c + Vector2(-5, -29) * k, Vector2(10, 8) * k), Color(0.25, 0.25, 0.28, a))
+	btn.draw_line(c + Vector2(0, -29) * k, c + Vector2(9, -40) * k, Color(0.85, 0.7, 0.4, a), 4.0)
+	btn.draw_circle(c + Vector2(10, -42) * k, (5.0 + 2.0 * sin(time_passed * 30.0)) * k, Color(1, 0.8, 0.2, a))
+	_btn_caption(btn, "даром" if cost == 0 else str(cost))
+
+
+## Значок ракеты на кнопке: корпус, красный нос, огонь из сопла. Подпись — цена или «4/4».
+func _draw_rocket_btn() -> void:
+	var btn := rocket_button
+	if player == null:
+		return
+	var c := btn.size * 0.5 + Vector2(0, -8)
+	var k := 1.2
+	btn.draw_rect(Rect2(c + Vector2(-24, -8) * k, Vector2(42, 16) * k), Color(0.92, 0.92, 0.96))
+	btn.draw_colored_polygon(PackedVector2Array([c + Vector2(18, -8) * k, c + Vector2(34, 0) * k, c + Vector2(18, 8) * k]), Color(0.85, 0.15, 0.1))
+	btn.draw_colored_polygon(PackedVector2Array([c + Vector2(-24, -8) * k, c + Vector2(-32, -16) * k, c + Vector2(-16, -8) * k]), Color(0.6, 0.6, 0.65))
+	btn.draw_colored_polygon(PackedVector2Array([c + Vector2(-24, 8) * k, c + Vector2(-32, 16) * k, c + Vector2(-16, 8) * k]), Color(0.6, 0.6, 0.65))
+	var flame := 10.0 + 5.0 * sin(time_passed * 25.0)
+	btn.draw_colored_polygon(PackedVector2Array([c + Vector2(-24, -5) * k, c + Vector2(-24 - flame, 0) * k, c + Vector2(-24, 5) * k]), Color(1, 0.75, 0.1))
+	var full: bool = player.rockets >= C.ROCKET_MAX
+	_btn_caption(btn, "%d/%d" % [player.rockets, C.ROCKET_MAX] if full else str(rocket_cost()))
+
+
+## Экран смерти: плавно появляется (DEATH_SCREEN_FADE_IN) и гаснет (DEATH_SCREEN_FADE_OUT), всего DEATH_SCREEN_TIME секунд.
+func _update_death_screen(delta: float) -> void:
+	if death_screen == null or not death_screen.visible:
+		return
+	death_timer -= delta
+	var shown := C.DEATH_SCREEN_TIME - death_timer  # сколько уже показан
+	death_screen.modulate.a = clampf(minf(shown / C.DEATH_SCREEN_FADE_IN, death_timer / C.DEATH_SCREEN_FADE_OUT), 0.0, 1.0)
+	if death_timer <= 0.0:
+		death_screen.hide()
+
+
 ## Крупная надпись по центру — только серферу s.
 func msg_to(s: Node2D, text: String, duration: float) -> void:
 	if not _is_human(s):
@@ -1722,9 +2146,18 @@ func _spawn_fx(kind: String, pos: Vector2, extra: float) -> void:
 				var vel := Vector2.from_angle(TAU * k / 20.0) * randf_range(150.0, 350.0)
 				sparks.append({"pos": pos, "vel": vel, "life": 0.5, "color": C.LIGHTNING_COLOR})
 		"bomb":
+			booms.append({"pos": pos, "life": C.BOOM_TIME, "r": C.BOMB_RADIUS * 1.15})
 			for k in 28:
 				var vel := Vector2.from_angle(TAU * k / 28.0) * randf_range(120.0, 300.0)
 				sparks.append({"pos": pos, "vel": vel, "life": 0.6, "color": Color(1.0, randf_range(0.3, 0.7), 0.1)})
+		"boom":
+			booms.append({"pos": pos, "life": C.BOOM_TIME})
+			for k in 26:
+				var vel := Vector2.from_angle(randf() * TAU) * randf_range(160.0, 420.0)
+				sparks.append({"pos": pos, "vel": vel, "life": randf_range(0.4, 0.8), "color": Color(1.0, randf_range(0.35, 0.85), 0.1)})
+			for k in 8:  # обломки доски
+				var vel := Vector2.from_angle(randf() * TAU) * randf_range(120.0, 260.0) + Vector2(0, -120)
+				sparks.append({"pos": pos, "vel": vel, "life": 0.9, "color": Color(0.95, 0.9, 0.7)})
 		"rocket":
 			for k in 16:
 				var vel := Vector2.from_angle(TAU * k / 16.0) * randf_range(120.0, 260.0)
@@ -2233,6 +2666,9 @@ func _apply_events(events: Array) -> void:
 			"m":
 				if e[3] == my_world_lane:
 					_show_message(e[1], e[2])
+			"d":
+				if e[4] == my_world_lane:
+					_show_death_screen(e[1], e[2], e[3])
 			"x":
 				if e[4] == my_world_lane:
 					continue

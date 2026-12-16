@@ -217,4 +217,3 @@ func _draw_body(shift: Vector2) -> void:
 			draw_colored_polygon(PackedVector2Array([Vector2(-6, -10), Vector2(4, -28), Vector2(12, -10)]), Color(0.38, 0.43, 0.48))
 			draw_circle(Vector2(26, -4), 3, Color.BLACK)
 			draw_line(Vector2(18, 6), Vector2(38, 3), Color(0.8, 0.1, 0.1), 3.0)
-			draw_arc(Vector2.ZERO, C.BITE_RADIUS / C.ART_SCALE, 0, TAU, 24, Color(1, 0.2, 0.2, 0.5), 2.0)
